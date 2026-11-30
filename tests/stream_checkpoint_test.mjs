@@ -127,12 +127,27 @@ test('buildInferencePayload respects manual fields, naming policy, and Session-o
   assert.ok(!props.includes('branch'), 'branch requires directory.repository');
   assert.ok(payload.tools[0].parameters.properties.reference_proposals);
   assert.match(payload.systemPrompt, /belong to this Session/);
+  assert.doesNotMatch(payload.systemPrompt, /Session title:/);
 
   const manualNaming = makeCatalog({ naming: { stream: 'manual', session: 'manual' } });
   const streamPayload = buildInferencePayload({ type: 'stream', catalog: manualNaming, messages: [] });
   const streamProps = Object.keys(streamPayload.tools[0].parameters.properties.changes.properties);
   assert.ok(!streamProps.includes('title'), 'naming.stream=manual omits stream title');
   assert.ok(streamProps.includes('goal'));
+  assert.doesNotMatch(streamPayload.systemPrompt, /Stream title:/);
+});
+
+test('enrollment gets both naming prompts; each automatic report gets its own', () => {
+  const prompt = (type, catalog) => buildInferencePayload({ type, catalog, messages: [] }).systemPrompt;
+  const enrollment = prompt('enroll', makeCatalog({ stream: null, session: null }));
+  const session = prompt('session', makeCatalog());
+  const stream = prompt('stream', makeCatalog());
+  assert.match(enrollment, /Stream title:/);
+  assert.match(enrollment, /Session title:/);
+  assert.match(session, /Session title:/);
+  assert.doesNotMatch(session, /Stream title:/);
+  assert.match(stream, /Stream title:/);
+  assert.doesNotMatch(stream, /Session title:/);
 });
 
 test('parseInferenceResponse strips disallowed fields, drops non-clearable nulls, and formats errors cleanly', () => {
@@ -433,7 +448,7 @@ test('runReport enroll attaches to an existing candidate Stream via stream_key w
       automaticEnrollment: true,
       capture: async () => ({
         native: 'sess-attach',
-        cwd: '/work',
+        cwd: '/private-parent/worktrees/dotfiles/',
         evidence: { messages: [{ role: 'user', content: 'Update dotfiles tab marks' }], leafId: 'm1' },
         catalog: structuredClone(state),
         valid: () => true,
@@ -456,6 +471,8 @@ test('runReport enroll attaches to an existing candidate Stream via stream_key w
         if (req.type === 'enroll') {
           capturedEnrollRequest = req;
           const payload = buildInferencePayload(req);
+          assert.equal(JSON.parse(payload.messages.at(-1).content).working_directory_name, 'dotfiles');
+          assert.doesNotMatch(JSON.stringify(payload.messages), /private-parent/);
           assert.ok(payload.tools[0].parameters.properties.stream_key);
           const parsed = parseInferenceResponse(
             req,
@@ -490,6 +507,7 @@ test('runReport enroll attaches to an existing candidate Stream via stream_key w
       },
       createSession: async (id, input) => {
         assert.equal(input.stream, 'host/existing-effort');
+        assert.equal(input.directory, '/private-parent/worktrees/dotfiles/');
         state.stream = existingStream;
         state.session = makeSession({
           id,

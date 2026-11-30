@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import {
   automaticStreamFieldNames,
   buildSessionReportEdit,
@@ -109,6 +110,7 @@ export async function runReport(
 
     const enrolled = await generate({
       type: "enroll",
+      working_directory_name: basename(capture.cwd),
       catalog: enrollCatalog,
       messages: capture.evidence.messages,
       instructions,

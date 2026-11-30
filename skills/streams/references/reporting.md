@@ -17,6 +17,8 @@ Keep these snapshots immutable while generating updates:
 - A **Session report** sees the conversation, the Session's own `references` (including `dropped` entries), and `session.directory`. It can propose updates to `title` (when `!session.title.manual` and `naming.session == "automatic"`), `status` (`active`, `waiting`, `blocked`, `parked`, `done` — never `closed`), `recap`, `next` (nullable; set to `null` when done with no genuine follow-up), `directory.repository.branch` (when `directory.repository` is set), and `references`.
   - Status meanings: `active` = work underway; `waiting` = paused waiting for the user (decision, answer, review, approval, or manual step — not merely because a turn ended during ongoing work); `blocked` = stopped on an external event or dependency (CI, another person's PR review or reply, another team or ticket, upstream fix, or external access/service issue); `parked` = explicitly paused; `done` = this contribution finished with no newer accepted task remaining.
 - A **Stream report** updates only `title` (when `!stream.title.manual` and `naming.stream == "automatic"`) and `goal` (when `!stream.goal?.manual`). It never edits Stream status (which is derived from Sessions).
+- Name the Stream for the shared effort. Its title should still fit when another Session takes on a different part of the work.
+- Name the Session so the user can pick it from a list without seeing its Stream. Use the shortest recognizable name for the thing they asked about or are making. Keep the user's spelling and any qualifier that distinguishes this conversation. A word from the Stream title can help. Keep a fitting title as work progresses; replace a generic working title once the work has a concrete name.
 - For short forms (`short` inside `goal`, `recap`, `next`), keep under 25 characters (prefer 1–3 words). Never echo lifecycle status or repeat the Session title; use `null` when no short form adds new information.
 
 ## 2. Submit checked edits via `--input -`
@@ -72,6 +74,8 @@ EOF
   - Exit `1` or `2`: the request failed and wrote nothing.
 
 ## 3. Initial enrollment
+
+For the initial Session title, the memorable words from a document title or a product name alone may be enough. If the user asked about a PR by number, keep that number with its topic. When they say “this repo”, the working directory’s name can help identify the subject. The directory alone does not establish Stream membership.
 
 When no Session record exists yet and policy permits enrollment:
 

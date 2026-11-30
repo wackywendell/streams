@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { buildInferencePayload, projectMessages, runPreparedInference } from "./agent.ts";
 import type { EnrollmentInference, ReportInference, InferencePayload, InferenceRuntime, InferenceObserver, InferenceResult, ModelSelection } from "./agent.ts";
@@ -27,7 +28,13 @@ export function prepare(recording: Capture, task: Task, prompt?: string, trim = 
  if (task.type === "enroll" && task.reset) throw Error("Enrollment cannot be reset");
  if (task.type === "enroll" && sample.catalog.session) throw Error("Enrollment requires an unbound captured conversation");
  if (task.type !== "enroll" && !sample.catalog[task.type]) throw Error(`No captured ${task.type} card`);
- const input: Input = {type: task.type, catalog: structuredClone(sample.catalog), messages: structuredClone(sample.evidence.messages), ...(task.reset ? {reset: true} : {})};
+ const input: Input = {
+  type: task.type,
+  catalog: structuredClone(sample.catalog),
+  messages: structuredClone(sample.evidence.messages),
+  ...(task.type === "enroll" ? {working_directory_name: basename(sample.cwd)} : {}),
+  ...(task.reset ? {reset: true} : {}),
+ };
  return prepareInput(input, {capture_id: recording.id, sample: task.sample, host_id: sample.host_id, native_session_id: sample.native_session_id, cwd: sample.cwd, leafId: sample.evidence.leafId}, prompt, trim);
 }
 /** Replay supplies its current sandbox cards here rather than rereading captured cards. */

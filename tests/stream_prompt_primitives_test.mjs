@@ -194,6 +194,22 @@ test('one full recording prepares independently trimmed/full requests and prompt
   }
 });
 
+test('frozen enrollment uses only the captured directory name, with no hint at the root', (t) => {
+  const f = fixture();
+  t.after(f.dispose);
+  const sample = f.capture.samples[0];
+  sample.catalog.session = null;
+  const task = { sample: 0, type: 'enroll' };
+  sample.cwd = '/private-parent/ledger-tools';
+  const { model_request } = prepare(f.capture, task);
+  assert.equal(JSON.parse(model_request.messages.at(-1).content).working_directory_name, 'ledger-tools');
+  assert.doesNotMatch(JSON.stringify(model_request.messages), /private-parent/);
+
+  sample.cwd = '/';
+  const root = prepare(f.capture, task).model_request;
+  assert.ok(!Object.hasOwn(JSON.parse(root.messages.at(-1).content), 'working_directory_name'));
+});
+
 test('saved requests round-trip, use exact rendered input across reruns, and retain raw invalid responses', async () => {
   const f = fixture();
   try {
