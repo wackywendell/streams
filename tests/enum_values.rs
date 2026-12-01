@@ -92,6 +92,7 @@ fn native_enums_require_string_wire_values() {
         (Harness::Pi, "pi"),
         (Harness::Codex, "codex"),
         (Harness::Claude, "claude"),
+        (Harness::Agy, "agy"),
     ]);
     roundtrip(&[
         (NativeIdentityKind::Id, "id"),

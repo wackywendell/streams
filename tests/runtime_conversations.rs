@@ -24,6 +24,7 @@ fn fixture(harness: Harness) -> (&'static str, &'static str) {
             "native-claude",
             include_str!("fixtures/runtime/claude.jsonl"),
         ),
+        Harness::Agy => unreachable!("agy transcripts do not carry a self-describing ID header"),
     }
 }
 
@@ -44,6 +45,7 @@ fn roots(path: &Path) -> ConversationRoots {
         pi: vec![path.into()],
         codex: vec![path.into()],
         claude: vec![path.into()],
+        agy: vec![path.into()],
     }
 }
 
@@ -53,6 +55,7 @@ fn native_enums_have_strict_lowercase_string_and_serde_conversions() {
         (Harness::Pi, "pi"),
         (Harness::Codex, "codex"),
         (Harness::Claude, "claude"),
+        (Harness::Agy, "agy"),
     ] {
         assert_eq!(value.parse::<Harness>().unwrap(), harness);
         assert_eq!(harness.to_string(), value);

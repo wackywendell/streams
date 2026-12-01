@@ -43,6 +43,7 @@ pub enum Harness {
     Pi,
     Codex,
     Claude,
+    Agy,
 }
 
 /// Native metadata distinguishes an advertised canonical ID from an exact saved path.
@@ -88,6 +89,7 @@ pub struct ConversationRoots {
     pub pi: Vec<PathBuf>,
     pub codex: Vec<PathBuf>,
     pub claude: Vec<PathBuf>,
+    pub agy: Vec<PathBuf>,
 }
 
 impl ConversationRoots {
@@ -100,10 +102,15 @@ impl ConversationRoots {
         let pi = base("PI_CODING_AGENT_DIR", home.join(".pi/agent"));
         let codex = base("CODEX_HOME", home.join(".codex"));
         let claude = base("CLAUDE_CONFIG_DIR", home.join(".claude"));
+        let agy = base(
+            "ANTIGRAVITY_APP_DATA_DIR",
+            home.join(".gemini/antigravity-cli"),
+        );
         Ok(Self {
             pi: vec![pi.join("sessions")],
             codex: vec![codex.join("sessions"), codex.join("archived_sessions")],
             claude: vec![claude.join("projects")],
+            agy: vec![agy.join("brain")],
         })
     }
 
@@ -112,6 +119,7 @@ impl ConversationRoots {
             Harness::Pi => &self.pi,
             Harness::Codex => &self.codex,
             Harness::Claude => &self.claude,
+            Harness::Agy => &self.agy,
         }
     }
 }
@@ -183,6 +191,11 @@ fn identity_prefix(harness: Harness, bytes: &[u8]) -> Result<String> {
             }
             identities.into_iter().next().expect("one identity")
         }
+        Harness::Agy => {
+            return Err(invalid(
+                "agy transcripts do not embed a self-describing conversation ID",
+            ));
+        }
     };
     text(&id)?;
     Ok(id)
@@ -210,7 +223,7 @@ fn read_identity_prefix(harness: Harness, reader: impl Read) -> std::io::Result<
     let mut reader = reader.take((LIMIT + 1) as u64);
     let mut prefix = Vec::new();
     match harness {
-        Harness::Pi | Harness::Codex => {
+        Harness::Pi | Harness::Codex | Harness::Agy => {
             BufReader::with_capacity(256, reader).read_until(b'\n', &mut prefix)?;
         }
         Harness::Claude => {

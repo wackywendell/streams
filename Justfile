@@ -64,11 +64,15 @@ test-herdr:
 test-herdr-app:
     node --test integrations/herdr-app/tests/state.test.mjs integrations/herdr-app/tests/ui_smoke.test.mjs
 
+# Run Antigravity CLI plugin transcript, workflow, lock, and hook tests
+test-agy:
+    node --test integrations/agy-plugin/tests/transcript.test.mjs integrations/agy-plugin/tests/workflow.test.mjs integrations/agy-plugin/tests/hooks.test.mjs
+
 # Development gate: Rust contracts and Pi tests, not full acceptance
 test-fast: test-rust-fast test-pi
 
 # Full Rust-only acceptance: contracts, file transport, Pi, Herdr boundaries and replay
-test: test-rust test-pi test-herdr test-herdr-app test-replay test-native-rust
+test: test-rust test-pi test-herdr test-herdr-app test-agy test-replay test-native-rust
 
 # Install the streams Rust CLI release binary into STREAMS_INSTALL_ROOT (default ~/.local)
 install-cli:
@@ -97,6 +101,23 @@ install-herdr-app: install-herdr-app-mod
     home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
     mkdir -p "$home/layouts"
     cp integrations/herdr-app/layouts/streams.json "$home/layouts/streams.json"
+
+# Install the Antigravity CLI Streams plugin into AGY_PLUGINS_DIR (default ~/.gemini/config/plugins)
+install-agy-plugin:
+    #!/usr/bin/env sh
+    set -eu
+    dir="${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/streams"
+    rm -rf "$dir"
+    mkdir -p "$dir/scripts" "$dir/lib" "$dir/skills/streams/references"
+    cp integrations/agy-plugin/plugin.json integrations/agy-plugin/hooks.json "$dir/"
+    cp integrations/agy-plugin/scripts/*.mjs "$dir/scripts/"
+    cp integrations/agy-plugin/lib/*.mjs "$dir/lib/"
+    cp skills/streams/SKILL.md "$dir/skills/streams/"
+    cp skills/streams/references/*.md "$dir/skills/streams/references/"
+    chmod +x "$dir/scripts/"*.mjs
+    if command -v agy >/dev/null 2>&1; then
+      agy plugin validate "$dir"
+    fi
 
 # Install the streams CLI binary and herdr-app mod
 install: install-cli install-herdr-app-mod

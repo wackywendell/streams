@@ -64,6 +64,6 @@ Both `stream edit` and `session edit` also accept `--input -` with a JSON object
 
 ## Other harnesses and generated reports
 
-Obtain the real native conversation ID: Pi's `get_session_id` / `$PI_SESSION_ID`, Codex's `CODEX_THREAD_ID`, or Claude's actual resume ID. Never invent an identity or copy another Session's ID.
+Obtain the real native conversation ID: Pi's `get_session_id` / `$PI_SESSION_ID`, Antigravity CLI's `agy/$ANTIGRAVITY_CONVERSATION_ID`, Codex's `CODEX_THREAD_ID`, or Claude's actual resume ID. Never invent an identity or copy another Session's ID.
 
 Use the [guarded reporting protocol](references/reporting.md) for generated progress or description updates outside Pi's built-in helper. Read persisted records before inference, send `before` checks with `session edit --input -` and `stream edit --input -`, respect manual marks and dropped references, and handle exit code `3` (`not_written`) without blind retries.

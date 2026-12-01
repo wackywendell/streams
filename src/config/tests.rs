@@ -31,6 +31,7 @@ fn config_keys_roundtrip_exact_wire_names() {
             ConfigKey::HerdrPaneHeightFraction,
             "herdr.pane_height_fraction",
         ),
+        (ConfigKey::PiCommand, "pi.command"),
         (ConfigKey::PiNamingSession, "pi.naming.session"),
         (ConfigKey::PiNamingImportEdits, "pi.naming.import_edits"),
         (ConfigKey::PiReportingMode, "pi.reporting.mode"),
@@ -51,6 +52,22 @@ fn config_keys_roundtrip_exact_wire_names() {
             ConfigKey::PiReportingDebugCommands,
             "pi.reporting.debug_commands",
         ),
+        (ConfigKey::AgyCommand, "agy.command"),
+        (ConfigKey::AgyNamingSession, "agy.naming.session"),
+        (ConfigKey::AgyReportingMode, "agy.reporting.mode"),
+        (
+            ConfigKey::AgyReportingEnrollment,
+            "agy.reporting.enrollment",
+        ),
+        (ConfigKey::AgyReportingFrequency, "agy.reporting.frequency"),
+        (ConfigKey::AgyReportingContext, "agy.reporting.context"),
+        (ConfigKey::AgyReportingModel, "agy.reporting.model"),
+        (
+            ConfigKey::AgyReportingSessionLogging,
+            "agy.reporting.session_logging",
+        ),
+        (ConfigKey::ClaudeCommand, "claude.command"),
+        (ConfigKey::CodexCommand, "codex.command"),
     ];
     assert_eq!(
         ConfigKey::iter().collect::<Vec<_>>(),
@@ -76,6 +93,11 @@ fn config_keys_roundtrip_exact_wire_names() {
         "pi",
         "pi.naming",
         "pi.reporting",
+        "agy",
+        "agy.naming",
+        "agy.reporting",
+        "claude",
+        "codex",
     ] {
         assert!(matches!(
             section.parse::<ConfigPath>().unwrap(),
@@ -237,4 +259,65 @@ fn overrides_normalize_paths_and_preserve_explicit_frontend() {
     let unknown: toml::Table =
         toml::from_str("[frontend]\nmode = \"third-party-adapter\"\n").unwrap();
     assert!(config().validate_overrides_toml(unknown).is_err());
+}
+
+#[test]
+fn harness_commands_and_agy_settings_validate_and_expand_tilde() {
+    let table: toml::Table = toml::from_str(
+        r#"
+[pi]
+command = "custom-pi"
+[agy]
+command = "~/bin/agy-wrapper"
+[agy.naming]
+session = false
+[agy.reporting]
+mode = "manual"
+enrollment = "manual"
+frequency = 3
+context = "full"
+model = "Claude Haiku 4.5 via Gateway"
+session_logging = true
+[claude]
+command = "custom-claude"
+[codex]
+command = "/usr/local/bin/custom-codex"
+"#,
+    )
+    .unwrap();
+    let validated = config().validate_overrides_toml(table).unwrap();
+    assert_eq!(
+        toml_table_to_json(&validated).unwrap(),
+        json!({
+            "pi": {"command": "custom-pi"},
+            "agy": {
+                "command": "/home/test/bin/agy-wrapper",
+                "naming": {"session": false},
+                "reporting": {
+                    "mode": "manual",
+                    "enrollment": "manual",
+                    "frequency": 3,
+                    "context": "full",
+                    "model": "Claude Haiku 4.5 via Gateway",
+                    "session_logging": true
+                }
+            },
+            "claude": {"command": "custom-claude"},
+            "codex": {"command": "/usr/local/bin/custom-codex"}
+        })
+    );
+    for (key, bad) in [
+        (ConfigKey::PiCommand, ""),
+        (ConfigKey::AgyCommand, " leading"),
+        (ConfigKey::ClaudeCommand, "bad\0cmd"),
+        (ConfigKey::CodexCommand, "   "),
+        (ConfigKey::AgyReportingFrequency, "0"),
+        (ConfigKey::AgyReportingContext, "raw"),
+        (ConfigKey::AgyReportingModel, " "),
+    ] {
+        assert!(
+            config().parse_toml_value(key, bad).is_err(),
+            "{key} {bad:?}"
+        );
+    }
 }

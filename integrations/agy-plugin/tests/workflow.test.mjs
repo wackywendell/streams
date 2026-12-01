@@ -1,0 +1,396 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createAgyCliGenerator } from "../lib/agy-infer.mjs";
+import { ConversationStateStore } from "../lib/lock.mjs";
+import { buildSessionReportEdit, buildStreamReportEdit } from "../lib/prompts.mjs";
+import { runAgyReport, runSessionStart } from "../lib/workflow.mjs";
+
+function makeConfig(overrides = {}) {
+  return {
+    naming: { stream: "automatic", session: "automatic" },
+    agy: {
+      command: "agy",
+      naming: { session: true },
+      reporting: {
+        mode: "automatic",
+        enrollment: "automatic",
+        frequency: 1,
+        context: "trimmed",
+        session_logging: false,
+      },
+      ...overrides,
+    },
+  };
+}
+
+function makeFakeCli({ config = makeConfig(), session = null, stream = null, candidates = [] } = {}) {
+  const state = { session, stream };
+  const calls = [];
+  return {
+    calls,
+    state,
+    async getConfig() {
+      return config;
+    },
+    async showSession() {
+      return state.session;
+    },
+    async context() {
+      return {
+        session: state.session,
+        stream: state.stream,
+        naming: config.naming,
+      };
+    },
+    async enrollmentCandidates() {
+      return { attachedStream: null, candidates };
+    },
+    async createStream(input) {
+      calls.push(["createStream", input]);
+      state.stream = {
+        host_id: "h1",
+        id: "st-new",
+        title: { text: input.title, manual: false },
+        goal: input.goal ? { text: input.goal, short: input.goalShort ?? null, manual: false } : null,
+        status: "active",
+      };
+      return { key: "h1/st-new" };
+    },
+    async createSession(id, input) {
+      calls.push(["createSession", id, input]);
+      state.session = {
+        host_id: "h1",
+        harness: "agy",
+        id,
+        stream_id: input.stream.split("/")[1],
+        title: { text: input.title, manual: false },
+        status: "active",
+        recap: null,
+        next: null,
+        directory: { path: input.directory, repository: null },
+        references: {},
+      };
+      if (!state.stream) {
+        state.stream = {
+          host_id: "h1",
+          id: state.session.stream_id,
+          title: { text: "Existing Effort", manual: false },
+          goal: null,
+          status: "active",
+        };
+      }
+      return { key: `h1/agy/${id}` };
+    },
+    async editSession(target, body) {
+      calls.push(["editSession", target, body]);
+      if (body.changes.title) state.session.title = body.changes.title;
+      if (body.changes.status) state.session.status = body.changes.status;
+      if (Object.hasOwn(body.changes, "recap")) state.session.recap = body.changes.recap;
+      if (Object.hasOwn(body.changes, "next")) state.session.next = body.changes.next;
+      return { key: target, not_written: {}, partial: false };
+    },
+    async editStream(target, body) {
+      calls.push(["editStream", target, body]);
+      if (body.changes.title) state.stream.title = body.changes.title;
+      if (body.changes.goal) state.stream.goal = body.changes.goal;
+      return { key: target, not_written: {}, partial: false };
+    },
+    async markLifecycle(id, action) {
+      calls.push(["markLifecycle", id, action]);
+      if (state.session && action === "resume" && state.session.status === "parked") {
+        state.session.status = "active";
+        return { changed: true, session: state.session };
+      }
+      return { changed: false, session: state.session };
+    },
+    async writeSessionLabel(sessionKey, _signal, streamKey) {
+      calls.push(["writeSessionLabel", sessionKey, streamKey]);
+    },
+  };
+}
+
+test("runAgyReport enrolls into matching candidate stream, updates session/stream, and syncs title one-way", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "streams-agy-wf-"));
+  try {
+    const store = new ConversationStateStore(dir);
+    const cli = makeFakeCli({
+      candidates: [{ key: "h1/st-existing", title: "Streams Agy", status: "active", in_current_space: true }],
+    });
+    const syncedTitles = [];
+    const lsClient = {
+      available: true,
+      async syncTitle(id, title) {
+        syncedTitles.push([id, title]);
+        return true;
+      },
+    };
+    const seenTasks = [];
+    const res = await runAgyReport({
+      conversationId: "conv-1",
+      cwd: "/repo/streams",
+      transcriptPath: "/tmp/tx.jsonl",
+      cli,
+      lsClient,
+      stateStore: store,
+      readTranscript: () => ({
+        messages: [
+          { role: "user", text: "Add agy plugin" },
+          { role: "assistant", text: "Implemented hooks" },
+        ],
+        userTurns: 1,
+        lastStepIndex: 2,
+      }),
+      createGenerator: () => async (req) => {
+        seenTasks.push(req.type);
+        if (req.type === "enroll") {
+          return {
+            meaningful: true,
+            stream_key: "h1/st-existing",
+            session: { title: "Agy plugin" },
+          };
+        }
+        if (req.type === "session") {
+          return {
+            changes: {
+              title: "Agy hooks",
+              status: "active",
+              recap: { text: "Built agy plugin hooks and worker.", short: "Agy hooks" },
+              next: { text: "Run end-to-end tests.", short: "Run tests" },
+            },
+            reference_proposals: [],
+          };
+        }
+        return { changes: {} };
+      },
+    });
+
+    assert.equal(res.reported, true);
+    assert.deepEqual(seenTasks, ["enroll", "session", "stream"]);
+    assert.ok(cli.calls.some(([name, id, input]) => name === "createSession" && id === "conv-1" && input.stream === "h1/st-existing"));
+    assert.ok(!cli.calls.some(([name]) => name === "createStream"));
+    assert.deepEqual(syncedTitles, [["conv-1", "Agy hooks"]]);
+
+    // Repeating with the same step index skips without calling generator again.
+    const second = await runAgyReport({
+      conversationId: "conv-1",
+      cwd: "/repo/streams",
+      transcriptPath: "/tmp/tx.jsonl",
+      cli,
+      lsClient,
+      stateStore: store,
+      readTranscript: () => ({
+        messages: [{ role: "user", text: "Add agy plugin" }],
+        userTurns: 1,
+        lastStepIndex: 2,
+      }),
+      createGenerator: () => async () => {
+        throw new Error("should not invoke generator for unchanged step index");
+      },
+    });
+    assert.equal(second.reported, false);
+    assert.equal(second.reason, "no_new_steps");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runAgyReport respects manual mode, manual enrollment, frequency, and agy.naming.session=false", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "streams-agy-gate-"));
+  try {
+    const store = new ConversationStateStore(dir);
+    const manualCli = makeFakeCli({
+      config: makeConfig({
+        reporting: { mode: "manual", enrollment: "automatic", frequency: 1, context: "trimmed", session_logging: false },
+      }),
+    });
+    const manualRes = await runAgyReport({
+      conversationId: "conv-m",
+      cwd: "/repo",
+      transcriptPath: "/tmp/tx.jsonl",
+      cli: manualCli,
+      lsClient: { available: false },
+      stateStore: store,
+      readTranscript: () => ({ messages: [{ role: "user", text: "hi" }], userTurns: 1, lastStepIndex: 1 }),
+      createGenerator: () => async () => {
+        throw new Error("must not run in manual mode");
+      },
+    });
+    assert.equal(manualRes.reason, "manual_mode");
+
+    const freqCli = makeFakeCli({
+      config: makeConfig({
+        naming: { session: false },
+        reporting: { mode: "automatic", enrollment: "manual", frequency: 2, context: "trimmed", session_logging: false },
+      }),
+    });
+    const freqRes = await runAgyReport({
+      conversationId: "conv-f",
+      cwd: "/repo",
+      transcriptPath: "/tmp/tx.jsonl",
+      cli: freqCli,
+      lsClient: { available: true, async syncTitle() { throw new Error("must not sync"); } },
+      stateStore: store,
+      readTranscript: () => ({ messages: [{ role: "user", text: "turn 1" }], userTurns: 1, lastStepIndex: 1 }),
+      createGenerator: () => async () => {
+        throw new Error("must wait for frequency");
+      },
+    });
+    assert.equal(freqRes.reason, "frequency_wait");
+
+    const enrollRes = await runAgyReport({
+      conversationId: "conv-f",
+      cwd: "/repo",
+      transcriptPath: "/tmp/tx.jsonl",
+      cli: freqCli,
+      lsClient: { available: false },
+      stateStore: store,
+      readTranscript: () => ({ messages: [{ role: "user", text: "turn 2" }], userTurns: 2, lastStepIndex: 2 }),
+      createGenerator: () => async () => {
+        throw new Error("must not auto-enroll when enrollment=manual");
+      },
+    });
+    assert.equal(enrollRes.reason, "manual_enrollment");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildSessionReportEdit and buildStreamReportEdit protect manual fields and filter invalid references", () => {
+  const session = {
+    title: { text: "Manual Tab", manual: true },
+    status: "active",
+    recap: null,
+    next: null,
+    directory: { path: "/repo/work", repository: { root: "/repo/work", branch: "main" } },
+    references: {
+      "docs/dropped.md": { kind: "document", name: "Dropped", purpose: "Old", role: "background", status: "dropped", manual: false },
+      "https://example.com/pr/1": { kind: "pr", name: "PR 1", purpose: "Keep manual", role: "deliverable", status: "active", manual: true },
+    },
+  };
+  const body = buildSessionReportEdit(
+    session,
+    { stream: "automatic", session: "automatic" },
+    { title: "Overwrite Attempt", status: "waiting", branch: "feat/agy" },
+    [
+      { kind: "document", key: "/etc/passwd", name: "Outside", purpose: "Bad", role: "background", status: "active" },
+      { kind: "document", key: "docs/dropped.md", name: "Re-add", purpose: "Bad", role: "background", status: "active" },
+      { kind: "pr", key: "https://example.com/pr/1", name: "Renamed", purpose: "Changed", role: "brief", status: "fulfilled" },
+      { kind: "document", key: "/repo/work/README.md", name: "Readme", purpose: "Docs", role: "deliverable", status: "active" },
+    ]
+  );
+
+  assert.equal(body.changes.title, undefined);
+  assert.equal(body.changes.status, "waiting");
+  assert.equal(body.changes.directory.repository.branch, "feat/agy");
+  assert.deepEqual(Object.keys(body.changes.references).sort(), ["README.md", "https://example.com/pr/1"]);
+  assert.equal(body.changes.references["https://example.com/pr/1"].name, "PR 1");
+  assert.equal(body.changes.references["https://example.com/pr/1"].status, "fulfilled");
+  assert.equal(body.changes.references["https://example.com/pr/1"].manual, true);
+
+  const streamBody = buildStreamReportEdit(
+    { title: { text: "Locked Stream", manual: true }, goal: { text: "Locked Goal", short: null, manual: true } },
+    { stream: "automatic", session: "automatic" },
+    { title: "New Title", goal: { text: "New Goal", short: "Goal" } }
+  );
+  assert.equal(streamBody, null);
+});
+
+test("createAgyCliGenerator passes configured command, model, STREAMS_AGY_WORKER=1, and deletes ephemeral conversation", async () => {
+  const runnerCalls = [];
+  const deleted = [];
+  const generator = createAgyCliGenerator({
+    command: "aigw-openweights-agy",
+    model: "claude-haiku-4.5",
+    cwd: "/repo/work",
+    parentConversationId: "parent-conv",
+    runner: async (program, args, options) => {
+      runnerCalls.push({ program, args, options });
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          conversation_id: "ephemeral-conv",
+          structured_output: { meaningful: true, session: { title: "Agy config" }, stream: { title: "Streams" } },
+        }),
+        stderr: "",
+      };
+    },
+    lsClient: {
+      available: true,
+      async deleteConversation(id) {
+        deleted.push(id);
+        return true;
+      },
+    },
+  });
+
+  const out = await generator({
+    type: "enroll",
+    working_directory_name: "streams",
+    catalog: { session: null, stream: null, naming: { stream: "automatic", session: "automatic" } },
+    messages: [{ role: "user", text: "Add agy config" }],
+  });
+
+  assert.equal(out.meaningful, true);
+  assert.equal(runnerCalls.length, 1);
+  assert.equal(runnerCalls[0].program, "aigw-openweights-agy");
+  assert.ok(runnerCalls[0].args.includes("--model"));
+  assert.ok(runnerCalls[0].args.includes("claude-haiku-4.5"));
+  assert.ok(runnerCalls[0].args.includes("--disable-slash-commands"));
+  assert.ok(runnerCalls[0].args.includes("--sandbox"));
+  assert.equal(runnerCalls[0].options.env.STREAMS_AGY_WORKER, "1");
+  assert.deepEqual(deleted, ["ephemeral-conv"]);
+});
+
+test("ConversationStateStore coalesces concurrent workers via pending marker", () => {
+  const dir = mkdtempSync(join(tmpdir(), "streams-agy-lock-"));
+  try {
+    const store = new ConversationStateStore(dir);
+    const release = store.tryAcquire("conv-lock", { step: 1 });
+    assert.equal(typeof release, "function");
+
+    const second = store.tryAcquire("conv-lock", { step: 2 });
+    assert.equal(second, null);
+
+    assert.deepEqual(store.consumePending("conv-lock"), { step: 2 });
+    assert.equal(store.consumePending("conv-lock"), null);
+    release();
+
+    const third = store.tryAcquire("conv-lock", { step: 3 });
+    assert.equal(typeof third, "function");
+    third();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runSessionStart labels terminal, resumes parked session, and syncs title", async () => {
+  const cli = makeFakeCli({
+    session: {
+      host_id: "h1",
+      harness: "agy",
+      id: "conv-s",
+      stream_id: "st-1",
+      title: { text: "Resumed Lane", manual: false },
+      status: "parked",
+    },
+  });
+  const synced = [];
+  const res = await runSessionStart({
+    conversationId: "conv-s",
+    cli,
+    lsClient: {
+      available: true,
+      async syncTitle(id, title) {
+        synced.push([id, title]);
+        return true;
+      },
+    },
+  });
+  assert.equal(res.enrolled, true);
+  assert.ok(cli.calls.some(([name, sKey, stKey]) => name === "writeSessionLabel" && sKey === "h1/agy/conv-s" && stKey === "h1/st-1"));
+  assert.ok(cli.calls.some(([name, id, action]) => name === "markLifecycle" && id === "conv-s" && action === "resume"));
+  assert.deepEqual(synced, [["conv-s", "Resumed Lane"]]);
+});

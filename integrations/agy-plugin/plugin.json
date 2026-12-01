@@ -1,0 +1,5 @@
+{
+  "name": "streams",
+  "version": "0.1.0",
+  "description": "Automatic work-card tracking, Herdr terminal labeling, and title sync for Antigravity CLI sessions in Streams."
+}

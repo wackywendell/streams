@@ -468,7 +468,7 @@ impl App {
                 workdir.display()
             )));
         }
-        let launch = LaunchSessionCommand::for_session(&session)?;
+        let launch = LaunchSessionCommand::for_session_with_settings(&session, opened.settings())?;
         let argv = launch.argv();
         let error = Command::new(&argv[0])
             .args(&argv[1..])

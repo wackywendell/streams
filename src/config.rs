@@ -53,6 +53,8 @@ pub enum ConfigKey {
     HerdrTimeoutMs,
     #[strum(serialize = "herdr.pane_height_fraction")]
     HerdrPaneHeightFraction,
+    #[strum(serialize = "pi.command")]
+    PiCommand,
     #[strum(serialize = "pi.naming.session")]
     PiNamingSession,
     #[strum(serialize = "pi.naming.import_edits")]
@@ -75,6 +77,26 @@ pub enum ConfigKey {
     PiReportingSessionLogging,
     #[strum(serialize = "pi.reporting.debug_commands")]
     PiReportingDebugCommands,
+    #[strum(serialize = "agy.command")]
+    AgyCommand,
+    #[strum(serialize = "agy.naming.session")]
+    AgyNamingSession,
+    #[strum(serialize = "agy.reporting.mode")]
+    AgyReportingMode,
+    #[strum(serialize = "agy.reporting.enrollment")]
+    AgyReportingEnrollment,
+    #[strum(serialize = "agy.reporting.frequency")]
+    AgyReportingFrequency,
+    #[strum(serialize = "agy.reporting.context")]
+    AgyReportingContext,
+    #[strum(serialize = "agy.reporting.model")]
+    AgyReportingModel,
+    #[strum(serialize = "agy.reporting.session_logging")]
+    AgyReportingSessionLogging,
+    #[strum(serialize = "claude.command")]
+    ClaudeCommand,
+    #[strum(serialize = "codex.command")]
+    CodexCommand,
 }
 
 /// Readable config paths (tables or leaves) accepted by `streams config get`.
@@ -104,6 +126,16 @@ pub enum ConfigSection {
     PiNaming,
     #[strum(serialize = "pi.reporting")]
     PiReporting,
+    #[strum(serialize = "agy")]
+    Agy,
+    #[strum(serialize = "agy.naming")]
+    AgyNaming,
+    #[strum(serialize = "agy.reporting")]
+    AgyReporting,
+    #[strum(serialize = "claude")]
+    Claude,
+    #[strum(serialize = "codex")]
+    Codex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +287,7 @@ impl Default for HerdrSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PiSettings {
+    pub command: String,
     pub session_naming: bool,
     pub import_edits: bool,
     pub reporting_mode: NamingMode,
@@ -269,6 +302,7 @@ pub struct PiSettings {
 impl Default for PiSettings {
     fn default() -> Self {
         Self {
+            command: "pi".into(),
             session_naming: true,
             import_edits: true,
             reporting_mode: NamingMode::Automatic,
@@ -278,6 +312,59 @@ impl Default for PiSettings {
             model: None,
             session_logging: false,
             debug_commands: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgySettings {
+    pub command: String,
+    pub session_naming: bool,
+    pub reporting_mode: NamingMode,
+    pub enrollment: NamingMode,
+    pub frequency: u32,
+    pub context: ReportingContext,
+    pub model: Option<String>,
+    pub session_logging: bool,
+}
+
+impl Default for AgySettings {
+    fn default() -> Self {
+        Self {
+            command: "agy".into(),
+            session_naming: true,
+            reporting_mode: NamingMode::Automatic,
+            enrollment: NamingMode::Automatic,
+            frequency: 1,
+            context: ReportingContext::Trimmed,
+            model: None,
+            session_logging: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeSettings {
+    pub command: String,
+}
+
+impl Default for ClaudeSettings {
+    fn default() -> Self {
+        Self {
+            command: "claude".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexSettings {
+    pub command: String,
+}
+
+impl Default for CodexSettings {
+    fn default() -> Self {
+        Self {
+            command: "codex".into(),
         }
     }
 }
@@ -323,6 +410,9 @@ pub struct Settings {
     pub sync: SyncSettings,
     pub herdr: HerdrSettings,
     pub pi: PiSettings,
+    pub agy: AgySettings,
+    pub claude: ClaudeSettings,
+    pub codex: CodexSettings,
 }
 
 #[derive(
@@ -513,6 +603,23 @@ impl Config {
                 }
                 "herdr" => self.validate_herdr_table(subtable)?,
                 "pi" => self.validate_pi_table(subtable)?,
+                "agy" => self.validate_agy_table(subtable)?,
+                "claude" => {
+                    for (name, v) in subtable.iter_mut() {
+                        let key = format!("claude.{name}").parse::<ConfigKey>().map_err(|_| {
+                            invalid(format!("unknown streams config key: claude.{name}"))
+                        })?;
+                        *v = self.validate_toml_value(key, v.clone())?;
+                    }
+                }
+                "codex" => {
+                    for (name, v) in subtable.iter_mut() {
+                        let key = format!("codex.{name}").parse::<ConfigKey>().map_err(|_| {
+                            invalid(format!("unknown streams config key: codex.{name}"))
+                        })?;
+                        *v = self.validate_toml_value(key, v.clone())?;
+                    }
+                }
                 _ => return Err(invalid(format!("invalid config section: {section}"))),
             }
         }
@@ -558,6 +665,9 @@ impl Config {
         for key_name in keys {
             let entry = table.get_mut(&key_name).expect("key exists");
             match key_name.as_str() {
+                "command" => {
+                    *entry = self.validate_toml_value(ConfigKey::PiCommand, entry.clone())?;
+                }
                 "naming" => {
                     let sub = entry
                         .as_table_mut()
@@ -585,6 +695,48 @@ impl Config {
                 _ => {
                     return Err(invalid(format!(
                         "unknown streams config key: pi.{key_name}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_agy_table(&self, table: &mut toml::Table) -> Result<()> {
+        let keys: Vec<String> = table.keys().cloned().collect();
+        for key_name in keys {
+            let entry = table.get_mut(&key_name).expect("key exists");
+            match key_name.as_str() {
+                "command" => {
+                    *entry = self.validate_toml_value(ConfigKey::AgyCommand, entry.clone())?;
+                }
+                "naming" => {
+                    let sub = entry
+                        .as_table_mut()
+                        .ok_or_else(|| invalid("config section agy.naming must be a table"))?;
+                    for (leaf, v) in sub.iter_mut() {
+                        let wire = format!("agy.naming.{leaf}");
+                        let key = wire
+                            .parse::<ConfigKey>()
+                            .map_err(|_| invalid(format!("unknown streams config key: {wire}")))?;
+                        *v = self.validate_toml_value(key, v.clone())?;
+                    }
+                }
+                "reporting" => {
+                    let sub = entry
+                        .as_table_mut()
+                        .ok_or_else(|| invalid("config section agy.reporting must be a table"))?;
+                    for (leaf, v) in sub.iter_mut() {
+                        let wire = format!("agy.reporting.{leaf}");
+                        let key = wire
+                            .parse::<ConfigKey>()
+                            .map_err(|_| invalid(format!("unknown streams config key: {wire}")))?;
+                        *v = self.validate_toml_value(key, v.clone())?;
+                    }
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "unknown streams config key: agy.{key_name}"
                     )));
                 }
             }
@@ -687,6 +839,10 @@ impl Config {
             None => None,
         };
         let pi = PiSettings {
+            command: lookup_toml(&data, "pi.command")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(pi_defaults.command),
             session_naming: lookup_toml(&data, "pi.naming.session")
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(pi_defaults.session_naming),
@@ -724,6 +880,61 @@ impl Config {
                 .unwrap_or(pi_defaults.debug_commands),
         };
 
+        let agy_defaults = AgySettings::default();
+        let agy = AgySettings {
+            command: lookup_toml(&data, "agy.command")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(agy_defaults.command),
+            session_naming: lookup_toml(&data, "agy.naming.session")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(agy_defaults.session_naming),
+            reporting_mode: lookup_toml(&data, "agy.reporting.mode")
+                .and_then(toml::Value::as_str)
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| invalid("invalid agy.reporting.mode"))?
+                .unwrap_or(agy_defaults.reporting_mode),
+            enrollment: lookup_toml(&data, "agy.reporting.enrollment")
+                .and_then(toml::Value::as_str)
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| invalid("invalid agy.reporting.enrollment"))?
+                .unwrap_or(agy_defaults.enrollment),
+            frequency: lookup_toml(&data, "agy.reporting.frequency")
+                .and_then(toml::Value::as_integer)
+                .map(|v| v as u32)
+                .unwrap_or(agy_defaults.frequency),
+            context: lookup_toml(&data, "agy.reporting.context")
+                .and_then(toml::Value::as_str)
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| invalid("invalid agy.reporting.context"))?
+                .unwrap_or(agy_defaults.context),
+            model: lookup_toml(&data, "agy.reporting.model")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned),
+            session_logging: lookup_toml(&data, "agy.reporting.session_logging")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(agy_defaults.session_logging),
+        };
+
+        let claude_defaults = ClaudeSettings::default();
+        let claude = ClaudeSettings {
+            command: lookup_toml(&data, "claude.command")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(claude_defaults.command),
+        };
+
+        let codex_defaults = CodexSettings::default();
+        let codex = CodexSettings {
+            command: lookup_toml(&data, "codex.command")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or(codex_defaults.command),
+        };
+
         Ok(Settings {
             catalog_root: PathBuf::from(root_val.as_str().expect("validated string")),
             frontend,
@@ -735,6 +946,9 @@ impl Config {
             sync,
             herdr,
             pi,
+            agy,
+            claude,
+            codex,
         })
     }
 
@@ -827,6 +1041,10 @@ impl Config {
         root.insert("herdr".into(), toml::Value::Table(herdr));
 
         let mut pi = toml::Table::new();
+        pi.insert(
+            "command".into(),
+            toml::Value::String(settings.pi.command.clone()),
+        );
         let mut pi_naming = toml::Table::new();
         pi_naming.insert(
             "session".into(),
@@ -874,6 +1092,59 @@ impl Config {
         );
         pi.insert("reporting".into(), toml::Value::Table(reporting));
         root.insert("pi".into(), toml::Value::Table(pi));
+
+        let mut agy = toml::Table::new();
+        agy.insert(
+            "command".into(),
+            toml::Value::String(settings.agy.command.clone()),
+        );
+        let mut agy_naming = toml::Table::new();
+        agy_naming.insert(
+            "session".into(),
+            toml::Value::Boolean(settings.agy.session_naming),
+        );
+        agy.insert("naming".into(), toml::Value::Table(agy_naming));
+
+        let mut agy_reporting = toml::Table::new();
+        agy_reporting.insert(
+            "mode".into(),
+            toml::Value::String(settings.agy.reporting_mode.as_ref().into()),
+        );
+        agy_reporting.insert(
+            "enrollment".into(),
+            toml::Value::String(settings.agy.enrollment.as_ref().into()),
+        );
+        agy_reporting.insert(
+            "frequency".into(),
+            toml::Value::Integer(i64::from(settings.agy.frequency)),
+        );
+        agy_reporting.insert(
+            "context".into(),
+            toml::Value::String(settings.agy.context.as_ref().into()),
+        );
+        if let Some(model) = &settings.agy.model {
+            agy_reporting.insert("model".into(), toml::Value::String(model.clone()));
+        }
+        agy_reporting.insert(
+            "session_logging".into(),
+            toml::Value::Boolean(settings.agy.session_logging),
+        );
+        agy.insert("reporting".into(), toml::Value::Table(agy_reporting));
+        root.insert("agy".into(), toml::Value::Table(agy));
+
+        let mut claude = toml::Table::new();
+        claude.insert(
+            "command".into(),
+            toml::Value::String(settings.claude.command.clone()),
+        );
+        root.insert("claude".into(), toml::Value::Table(claude));
+
+        let mut codex = toml::Table::new();
+        codex.insert(
+            "command".into(),
+            toml::Value::String(settings.codex.command.clone()),
+        );
+        root.insert("codex".into(), toml::Value::Table(codex));
 
         Ok(root)
     }
@@ -962,7 +1233,9 @@ impl Config {
             | ConfigKey::PiNamingSession
             | ConfigKey::PiNamingImportEdits
             | ConfigKey::PiReportingSessionLogging
-            | ConfigKey::PiReportingDebugCommands => match text {
+            | ConfigKey::PiReportingDebugCommands
+            | ConfigKey::AgyNamingSession
+            | ConfigKey::AgyReportingSessionLogging => match text {
                 "true" => toml::Value::Boolean(true),
                 "false" => toml::Value::Boolean(false),
                 _ => return Err(invalid(format!("{key} must be true or false"))),
@@ -985,10 +1258,10 @@ impl Config {
                     .map_err(|_| invalid("herdr.timeout_ms must be a positive integer"))?;
                 toml::Value::Integer(parsed)
             }
-            ConfigKey::PiReportingFrequency => {
+            ConfigKey::PiReportingFrequency | ConfigKey::AgyReportingFrequency => {
                 let parsed: i64 = text
                     .parse()
-                    .map_err(|_| invalid("pi.reporting.frequency must be an integer >= 1"))?;
+                    .map_err(|_| invalid(format!("{key} must be an integer >= 1")))?;
                 toml::Value::Integer(parsed)
             }
             ConfigKey::HerdrPaneHeightFraction => {
@@ -1036,7 +1309,9 @@ impl Config {
             ConfigKey::StreamNaming
             | ConfigKey::SessionNaming
             | ConfigKey::PiReportingMode
-            | ConfigKey::PiReportingEnrollment => {
+            | ConfigKey::PiReportingEnrollment
+            | ConfigKey::AgyReportingMode
+            | ConfigKey::AgyReportingEnrollment => {
                 text(key, &value)?
                     .parse::<NamingMode>()
                     .map_err(|_| invalid(format!("{key} must be automatic or manual")))?;
@@ -1054,6 +1329,19 @@ impl Config {
                     ));
                 }
                 Ok(toml::Value::String(path_text(&path)?.into()))
+            }
+            ConfigKey::PiCommand
+            | ConfigKey::AgyCommand
+            | ConfigKey::ClaudeCommand
+            | ConfigKey::CodexCommand => {
+                let raw = text(key, &value)?;
+                validate_model_part(key.as_ref(), raw)?;
+                if raw.starts_with('~') {
+                    let expanded = expanduser(raw, &self.home)?;
+                    Ok(toml::Value::String(path_text(&expanded)?.into()))
+                } else {
+                    Ok(value)
+                }
             }
             ConfigKey::HerdrViewerMode => {
                 text(key, &value)?.parse::<ViewerMode>().map_err(|_| {
@@ -1074,7 +1362,9 @@ impl Config {
             | ConfigKey::PiNamingSession
             | ConfigKey::PiNamingImportEdits
             | ConfigKey::PiReportingSessionLogging
-            | ConfigKey::PiReportingDebugCommands => {
+            | ConfigKey::PiReportingDebugCommands
+            | ConfigKey::AgyNamingSession
+            | ConfigKey::AgyReportingSessionLogging => {
                 if !value.is_bool() {
                     return Err(invalid(format!("{key} must be a boolean")));
                 }
@@ -1122,19 +1412,19 @@ impl Config {
                 }
                 Ok(value)
             }
-            ConfigKey::PiReportingFrequency => {
+            ConfigKey::PiReportingFrequency | ConfigKey::AgyReportingFrequency => {
                 let Some(n) = value.as_integer() else {
-                    return Err(invalid("pi.reporting.frequency must be an integer"));
+                    return Err(invalid(format!("{key} must be an integer")));
                 };
                 if n < 1 || u32::try_from(n).is_err() {
-                    return Err(invalid("pi.reporting.frequency must be an integer >= 1"));
+                    return Err(invalid(format!("{key} must be an integer >= 1")));
                 }
                 Ok(value)
             }
-            ConfigKey::PiReportingContext => {
+            ConfigKey::PiReportingContext | ConfigKey::AgyReportingContext => {
                 text(key, &value)?
                     .parse::<ReportingContext>()
-                    .map_err(|_| invalid("pi.reporting.context must be trimmed or full"))?;
+                    .map_err(|_| invalid(format!("{key} must be trimmed or full")))?;
                 Ok(value)
             }
             ConfigKey::PiReportingModel => {
@@ -1160,7 +1450,9 @@ impl Config {
                 validate_model_part("pi.reporting.model.id", id)?;
                 Ok(value)
             }
-            ConfigKey::PiReportingModelProvider | ConfigKey::PiReportingModelId => {
+            ConfigKey::PiReportingModelProvider
+            | ConfigKey::PiReportingModelId
+            | ConfigKey::AgyReportingModel => {
                 let s = value
                     .as_str()
                     .ok_or_else(|| invalid(format!("{key} must be a non-empty string")))?;

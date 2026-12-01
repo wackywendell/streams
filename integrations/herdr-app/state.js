@@ -273,7 +273,28 @@ export function unqualifyForMachine(id, machine = null) {
   return id.startsWith(prefix) ? id.slice(prefix.length) : id;
 }
 
-function isLivePiTerminal(term, pane, ag) {
+const OPENABLE_HARNESSES = new Set(["pi", "agy"]);
+
+function normalizeHarnessFromAgentKind(kind) {
+  if (typeof kind !== "string") return null;
+  const lower = kind.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower === "pi") return "pi";
+  if (lower === "antigravity" || lower === "agy") return "agy";
+  if (lower === "claude" || lower === "claude-code") return "claude";
+  if (lower === "codex") return "codex";
+  return lower;
+}
+
+function harnessFromSessionKey(sessionKey) {
+  if (typeof sessionKey !== "string") return null;
+  const parts = sessionKey.trim().split("/");
+  if (parts.length === 3 && parts[1]) return parts[1].toLowerCase();
+  if (parts.length === 2 && parts[0]) return parts[0].toLowerCase();
+  return null;
+}
+
+function isLiveEnrolledTerminal(term, pane, ag, sessionKey) {
   if (!term || (term.state && term.state !== "live")) return false;
   const explicitKind =
     (typeof ag?.app === "string" && ag.app) ||
@@ -291,12 +312,16 @@ function isLivePiTerminal(term, pane, ag) {
       pane?.program?.agent === true ||
       term?.program?.agent === true
   );
-  return explicitKind ? explicitKind.toLowerCase() === "pi" : hasAgentBool;
+  if (!explicitKind) return hasAgentBool;
+  const liveHarness = normalizeHarnessFromAgentKind(explicitKind);
+  if (!liveHarness || !OPENABLE_HARNESSES.has(liveHarness)) return false;
+  const sessionHarness = harnessFromSessionKey(sessionKey);
+  return !sessionHarness || sessionHarness === liveHarness;
 }
 
 /**
  * Build a map of terminalKey -> sessionKey for local and remote terminals that carry a non-empty
- * `streams.session` label AND have a live Pi agent reported by Herdr.
+ * `streams.session` label AND have a matching live agent reported by Herdr.
  */
 export function runningSessionTerminals({
   terminalList = [],
@@ -321,8 +346,8 @@ export function runningSessionTerminals({
     const addr = parsed.address;
     const sessionKey = term.labels?.[LABEL_SESSION];
     if (typeof sessionKey !== "string" || sessionKey.trim().length === 0) continue;
-    if (!isLivePiTerminal(term, paneByTerm.get(addr), agentByTerm.get(addr))) continue;
     const trimmed = sessionKey.trim();
+    if (!isLiveEnrolledTerminal(term, paneByTerm.get(addr), agentByTerm.get(addr), trimmed)) continue;
     if (staleSessionKeys?.has?.(trimmed)) continue;
     running.set(addr, trimmed);
   }
@@ -512,7 +537,7 @@ export function sessionForFramePane({
   const sessionKey = rawKey.trim();
   if (staleSessionKeys?.has?.(sessionKey)) return null;
   const liveAgent = (agents ?? []).find((a) => parseTerminalAddress(a)?.address === addr) ?? null;
-  if (!isLivePiTerminal(term, pane, liveAgent)) return null;
+  if (!isLiveEnrolledTerminal(term, pane, liveAgent, sessionKey)) return null;
   return {
     sessionKey,
     session: sessions?.get?.(sessionKey) ?? null,
@@ -835,7 +860,7 @@ export function formatHostStreamMeta({
 export function streamBulkActionState(stream) {
   const sessions = Array.isArray(stream?.sessions) ? stream.sessions : [];
   const activeSessions = sessions.filter((s) => s.status === "active");
-  const openableActivePi = activeSessions.filter((s) => !s.harness || s.harness === "pi");
+  const openableActive = activeSessions.filter((s) => !s.harness || OPENABLE_HARNESSES.has(s.harness));
   const parkableSessions = sessions.filter(
     (s) => s.status === "active" || s.status === "waiting" || s.status === "blocked"
   );
@@ -846,7 +871,7 @@ export function streamBulkActionState(stream) {
     activeSessions,
     parkableSessions,
     closableSessions,
-    canOpenActive: openableActivePi.length > 0,
+    canOpenActive: openableActive.length > 0,
     canParkAll: parkableSessions.length > 0,
     canCloseAll: closableSessions.length > 0,
     canDelete: Boolean(stream) && sessions.length === 0,
@@ -3458,16 +3483,16 @@ export class StreamsCoordinator {
     const parsed = parseJsonSafe(listOut.stdout);
     const allSessions = (parsed?.items ?? []).map(normalizeSession).filter(Boolean);
 
-    // Keep requested Sessions, active-only Pi Sessions, or all eligible (active + parked) Pi Sessions.
+    // Keep requested Sessions, active-only openable Sessions, or all eligible (active + parked) openable Sessions.
     let kept;
     if (sessions?.kind === "selected" && Array.isArray(sessions.session_ids)) {
       const wanted = new Set(sessions.session_ids);
       kept = allSessions.filter((s) => wanted.has(s.key) || wanted.has(s.id));
     } else if (sessions?.kind === "only_active") {
-      kept = allSessions.filter((s) => s.harness === "pi" && s.status === "active");
+      kept = allSessions.filter((s) => OPENABLE_HARNESSES.has(s.harness) && s.status === "active");
     } else {
       kept = allSessions.filter(
-        (s) => s.harness === "pi" && (s.status === "active" || s.status === "parked")
+        (s) => OPENABLE_HARNESSES.has(s.harness) && (s.status === "active" || s.status === "parked")
       );
     }
 
@@ -3475,7 +3500,7 @@ export class StreamsCoordinator {
       const msg =
         sessions?.kind === "selected"
           ? "Selected Session was not found in this Stream."
-          : "No eligible Pi Sessions to open for this Stream.";
+          : "No eligible Sessions to open for this Stream.";
       this.reportActionError("Could not resume Session", msg);
       return { ok: false, error: msg, launched: [], reused: [], missingDirectory: [] };
     }

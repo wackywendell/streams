@@ -17,6 +17,7 @@ import {
   qualifyForMachine,
   unqualifyForMachine,
   observeNoticeToken,
+  runningSessionTerminals,
   indexLive,
   resolveSidebarView,
   resolveTabRenameTarget,
@@ -4183,4 +4184,84 @@ test("Unified token cache: zero CLI calls on visited tab switch, sibling detail 
   assert.equal(cmds.includes(`session show ${s2.key}`), true);
   assert.equal(cmds.includes(`stream show ${st1.key}`), true);
   assert.equal(coord.sessions.get(s2.key)?.title, "Tab 2 Refreshed");
+});
+
+test("agy (antigravity) terminals match h1/agy sessions, reject cross-harness stale labels, and open via openStream", async () => {
+  const sAgy = makeSessionJson({
+    id: "agy-1",
+    harness: "agy",
+    stream_id: "st1",
+    title: "Agy Lane",
+    status: "active",
+    directory: { path: "/work/agy", repository: null },
+  });
+  const sAgyParked = makeSessionJson({
+    id: "agy-2",
+    harness: "agy",
+    stream_id: "st1",
+    title: "Agy Parked",
+    status: "parked",
+    directory: { path: "/work/agy2", repository: null },
+  });
+  const st = makeStreamJson({
+    id: "st1",
+    title: "Mixed Stream",
+    sessions: [
+      { key: sAgy.key, harness: "agy", title: sAgy.title, status: "active" },
+      { key: sAgyParked.key, harness: "agy", title: sAgyParked.title, status: "parked" },
+    ],
+  });
+
+  // Bulk action recognizes active agy sessions as openable.
+  const bulk = streamBulkActionState(st);
+  assert.equal(bulk.canOpenActive, true);
+
+  // runningSessionTerminals maps Herdr's "antigravity" app to agy, while rejecting stale cross-harness labels.
+  const running = runningSessionTerminals({
+    terminalList: [
+      { address: "t-agy", state: "live", labels: { [LABEL_SESSION]: sAgy.key } },
+      { address: "t-agy-stale-pi", state: "live", labels: { [LABEL_SESSION]: "h1/pi/old-pi" } },
+      { address: "t-pi-stale-agy", state: "live", labels: { [LABEL_SESSION]: "h1/agy/old-agy" } },
+    ],
+    panes: [
+      { pane: "p1", tab: "tab1", terminal: "t-agy", app: "antigravity", program: { key: "antigravity", agent: true } },
+      { pane: "p2", tab: "tab1", terminal: "t-agy-stale-pi", app: "antigravity", program: { key: "antigravity", agent: true } },
+      { pane: "p3", tab: "tab1", terminal: "t-pi-stale-agy", app: "pi", program: { key: "pi", agent: true } },
+    ],
+    agents: [
+      { address: "t-agy", app: "antigravity" },
+      { address: "t-agy-stale-pi", app: "antigravity" },
+      { address: "t-pi-stale-agy", app: "pi" },
+    ],
+  });
+  assert.deepEqual([...running.entries()], [["t-agy", sAgy.key]]);
+
+  // openStream reuses running agy terminal and launches stopped parked agy session.
+  const hcCalls = [];
+  const runner = createFakeRunner({
+    sessions: { [sAgy.key]: sAgy, [sAgyParked.key]: sAgyParked },
+    streams: { [st.key]: st },
+  });
+  const coord = new StreamsCoordinator({
+    exec: async (bin, args, opts) => {
+      if (bin === "hc") {
+        hcCalls.push(args);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return runner.exec(bin, args, opts);
+    },
+  });
+  const res = await coord.openWork({
+    stream: st.key,
+    terminalList: [
+      { address: "t-agy", state: "live", labels: { [LABEL_SESSION]: sAgy.key, [LABEL_STREAM]: st.key } },
+    ],
+    panes: [{ pane: "p1", tab: "tab1", terminal: "t-agy", app: "antigravity" }],
+    agents: [{ address: "t-agy", app: "antigravity" }],
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.reused, [{ session: sAgy.key, terminal: "t-agy" }]);
+  assert.equal(res.launched.length, 1);
+  assert.equal(res.launched[0].session, sAgyParked.key);
+  assert.equal(hcCalls.some((a) => a.includes("resume") && a.includes(sAgyParked.key)), true);
 });
