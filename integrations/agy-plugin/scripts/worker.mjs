@@ -23,8 +23,22 @@ async function main() {
   if (!conversationId) return;
 
   const store = new ConversationStateStore(resolveStateDir(process.env));
-  const release = store.tryAcquire(conversationId, initial);
-  if (!release) return;
+  const rawRelease = store.tryAcquire(conversationId, initial);
+  if (!rawRelease) return;
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    rawRelease();
+  };
+  const onSignal = (sig) => {
+    release();
+    process.exit(sig === "SIGINT" ? 130 : 143);
+  };
+  process.once("SIGTERM", () => onSignal("SIGTERM"));
+  process.once("SIGINT", () => onSignal("SIGINT"));
+  process.once("SIGHUP", () => onSignal("SIGHUP"));
 
   try {
     let current = initial;

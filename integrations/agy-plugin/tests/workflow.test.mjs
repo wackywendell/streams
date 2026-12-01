@@ -298,22 +298,30 @@ test("buildSessionReportEdit and buildStreamReportEdit protect manual fields and
   assert.equal(streamBody, null);
 });
 
-test("createAgyCliGenerator passes configured command, model, STREAMS_AGY_WORKER=1, and deletes ephemeral conversation", async () => {
+test("createAgyCliGenerator passes configured command, stream-json flags, model, STREAMS_AGY_WORKER=1, and deletes ephemeral conversation", async () => {
   const runnerCalls = [];
   const deleted = [];
   const generator = createAgyCliGenerator({
     command: "aigw-openweights-agy",
-    model: "claude-haiku-4.5",
+    model: "gemini-4-hydrogen",
     cwd: "/repo/work",
     parentConversationId: "parent-conv",
     runner: async (program, args, options) => {
       runnerCalls.push({ program, args, options });
       return {
         code: 0,
-        stdout: JSON.stringify({
-          conversation_id: "ephemeral-conv",
-          structured_output: { meaningful: true, session: { title: "Agy config" }, stream: { title: "Streams" } },
-        }),
+        stdout: [
+          JSON.stringify({ event: "init", conversation_id: "ephemeral-conv" }),
+          JSON.stringify({ event: "step_update", step_type: "agent_response" }),
+          JSON.stringify({
+            event: "result",
+            result: {
+              conversation_id: "ephemeral-conv",
+              status: "SUCCESS",
+              structured_output: { meaningful: true, session: { title: "Agy config" }, stream: { title: "Streams" } },
+            },
+          }),
+        ].join("\n") + "\n",
         stderr: "",
       };
     },
@@ -336,11 +344,17 @@ test("createAgyCliGenerator passes configured command, model, STREAMS_AGY_WORKER
   assert.equal(out.meaningful, true);
   assert.equal(runnerCalls.length, 1);
   assert.equal(runnerCalls[0].program, "aigw-openweights-agy");
-  assert.ok(runnerCalls[0].args.includes("--model"));
-  assert.ok(runnerCalls[0].args.includes("claude-haiku-4.5"));
+  assert.ok(!runnerCalls[0].args.includes("-p"));
+  assert.equal(runnerCalls[0].args[runnerCalls[0].args.indexOf("--input-format") + 1], "stream-json");
+  assert.equal(runnerCalls[0].args[runnerCalls[0].args.indexOf("--output-format") + 1], "stream-json");
+  assert.equal(runnerCalls[0].args[runnerCalls[0].args.indexOf("--model") + 1], "gemini-4-hydrogen");
   assert.ok(runnerCalls[0].args.includes("--disable-slash-commands"));
   assert.ok(runnerCalls[0].args.includes("--sandbox"));
   assert.equal(runnerCalls[0].options.env.STREAMS_AGY_WORKER, "1");
+  const stdinMsg = JSON.parse(runnerCalls[0].options.stdin.trim());
+  assert.equal(stdinMsg.event, "user");
+  assert.equal(typeof stdinMsg.message?.content, "string");
+  assert.ok(stdinMsg.message.content.includes("Add agy config"));
   assert.deepEqual(deleted, ["ephemeral-conv"]);
 });
 

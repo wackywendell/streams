@@ -173,11 +173,17 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
       fakeAgy,
       `
       const fs = require("node:fs");
-      const stdin = fs.readFileSync(0, "utf8");
+      const rawStdin = fs.readFileSync(0, "utf8").trim();
+      const inputEvent = JSON.parse(rawStdin);
+      if (inputEvent.event !== "user" || typeof inputEvent.message?.content !== "string") {
+        console.error("Expected stream-json user event on stdin");
+        process.exit(2);
+      }
+      const prompt = inputEvent.message.content;
       const args = process.argv.slice(2);
-      const task = stdin.includes('"task": "enroll"')
+      const task = prompt.includes('"task": "enroll"')
         ? "enroll"
-        : stdin.includes('"task": "session"')
+        : prompt.includes('"task": "session"')
           ? "session"
           : "stream";
       fs.appendFileSync(${JSON.stringify(agyCallsLog)}, JSON.stringify({
@@ -190,7 +196,8 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
         : task === "session"
           ? { changes: { status: "active", recap: { text: "Verified detached stop worker.", short: "Stop worker" } }, reference_proposals: [] }
           : { changes: {} };
-      console.log(JSON.stringify({ conversation_id: "ephemeral-" + task, structured_output }));
+      console.log(JSON.stringify({ event: "init", conversation_id: "ephemeral-" + task }));
+      console.log(JSON.stringify({ event: "result", result: { conversation_id: "ephemeral-" + task, status: "SUCCESS", structured_output } }));
       `
     );
 
@@ -327,4 +334,11 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
     await ls.close();
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("agy plugin bundles status, report, and name skills without duplicating /streams:streams", () => {
+  for (const name of ["status", "report", "name"]) {
+    assert.equal(existsSync(join(PLUGIN_ROOT, "skills", name, "SKILL.md")), true);
+  }
+  assert.equal(existsSync(join(PLUGIN_ROOT, "skills", "streams")), false);
 });

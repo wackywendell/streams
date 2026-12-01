@@ -2,7 +2,7 @@
 
 Streams keeps a personal catalog of ongoing work. Each Stream has a stable identity, a title, and an optional goal. Sessions belong to a Stream and own their progress (`recap` and `next`), working directory, references to documents, PRs, issues and links, and named artifacts. A Stream's status is derived from its Sessions. Plans and design decisions stay in project repositories, not in scratch notes.
 
-This checkout includes the Rust CLI (`streams`), the Pi work-card extension, the `herdr-app` mod, and the bundled agent skill.
+This checkout includes the Rust CLI (`streams`), the Pi work-card extension, the Antigravity CLI (`agy`) plugin, the `herdr-app` mod, and the shared agent skill.
 
 ## Run from this checkout
 
@@ -50,7 +50,7 @@ streams config set sync.auto_interval_minutes 10
 streams config path
 ```
 
-Core settings live in `$XDG_CONFIG_HOME/streams/config.toml` and include `catalog.root`, `frontend.mode`, `naming.stream`, `naming.session`, `lifecycle.decay_days` (default `14`, `0` disables), and `sync.auto_interval_minutes` (default `10`, `0` disables background sync after writes), alongside `herdr.*` and `pi.*` namespaces. `naming.stream` and `naming.session` are two-value settings (`automatic` or `manual`) controlling whether automatic reports may propose titles for Streams and Sessions. Defaults are `$XDG_DATA_HOME/streams/catalog`, `auto`, `automatic` for both naming settings, 14-day inactivity decay, and 10-minute automatic write-triggered sync.
+Core settings live in `$XDG_CONFIG_HOME/streams/config.toml` and include `catalog.root`, `frontend.mode`, `naming.stream`, `naming.session`, `lifecycle.decay_days` (default `14`, `0` disables), and `sync.auto_interval_minutes` (default `10`, `0` disables background sync after writes), alongside `herdr.*`, `pi.*`, `agy.*`, `claude.*`, and `codex.*` namespaces (each harness supports `<harness>.command` to configure its launch wrapper). `naming.stream` and `naming.session` are two-value settings (`automatic` or `manual`) controlling whether automatic reports may propose titles for Streams and Sessions. Defaults are `$XDG_DATA_HOME/streams/catalog`, `auto`, `automatic` for both naming settings, 14-day inactivity decay, and 10-minute automatic write-triggered sync.
 
 Format-5 catalog records use host-partitioned JSON files:
 
@@ -146,7 +146,7 @@ streams resume SESSION
 streams session resume SESSION
 ```
 
-`resume` runs the Session's harness (`pi`, `codex`, or `claude`) in its recorded `directory.path` inside the current terminal.
+`resume` runs the Session's harness (`pi`, `agy`, `codex`, or `claude`, using its configured `<harness>.command`) in its recorded `directory.path` inside the current terminal.
 
 ### Artifacts
 
@@ -195,21 +195,31 @@ streams debug prompts replay CAPTURE_ID --model PROVIDER/MODEL --json
 
 ## Integrations
 
+### Antigravity CLI (`agy`) plugin
+
+The Antigravity CLI plugin lives under [`integrations/agy-plugin`](integrations/agy-plugin) and uses the public `streams` CLI, `hc` (when running inside Herdr), and `agy`'s local Language Server API:
+
+- `SessionStart` syncs Herdr terminal labels (`streams.session` / `streams.stream`), marks `parked` sessions `active`, and mirrors Streams Session titles one-way to `agy` when `agy.naming.session` is enabled.
+- `Stop` spawns a detached background worker that enrolls and updates Session/Stream progress using `agy.command` (default `"agy"`, overridable for custom wrappers) and `agy.reporting.model` via `--input-format stream-json --output-format stream-json --json-schema`, then deletes the ephemeral inference conversation.
+- Plugin skills expose `/streams:status`, `/streams:report`, and `/streams:name` inside `agy`, while the shared `/streams` skill lives in [`skills/streams`](skills/streams).
+
 ### `herdr-app` mod
 
-The `herdr-app` mod lives under [`integrations/herdr-app`](integrations/herdr-app) and renders the Streams sidebar panel, pane header strip for enrolled Pi terminals, and Session detail popup. It calls the public `streams` CLI and `hc` directly (no daemon or custom RPC protocol):
+The `herdr-app` mod lives under [`integrations/herdr-app`](integrations/herdr-app) and renders the Streams sidebar panel, pane header strip for enrolled Pi and Antigravity CLI terminals, and Session detail popup. It calls the public `streams` CLI and `hc` directly (no daemon or custom RPC protocol):
 
 - On focus changes or `streams.saved` label changes, it reads the focused Session (`session show`) and its Stream (`stream show`), reconciling `streams.stream` labels via `hc label`.
-- Opening a Stream reuses running Pi Sessions or spawns `hc run ... streams session resume KEY` for stopped ones.
+- Opening a Stream reuses running Pi or Antigravity CLI Sessions or spawns `hc run ... streams session resume KEY` for stopped ones.
 - Saved documents and artifacts open via `session document read|view` and `artifact read|view`.
 
-Install the release `streams` CLI into `~/.local/bin/streams` and the `herdr-app` mod into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/streams/`:
+### Installing locally
+
+Install the release `streams` CLI into `~/.local/bin/streams`, the shared skill into `~/.agents/skills/streams` (leaving an existing symlink untouched), the `herdr-app` mod into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/streams/`, and (when `agy` or its plugins directory is present) the `agy` plugin into `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/streams/`:
 
 ```sh
 just install
 ```
 
-Or install only the mod (`just install-herdr-app-mod`), only the CLI (`just install-cli`), or both the mod and the reference layout (`just install-herdr-app`).
+Or install individual components: `just install-cli`, `just install-skill`, `just install-herdr-app-mod`, `just install-herdr-app` (mod + reference layout), or `just install-agy-plugin`.
 
 ### Classic Herdr work cards
 

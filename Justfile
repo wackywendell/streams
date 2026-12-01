@@ -81,6 +81,20 @@ install-cli:
     root="${STREAMS_INSTALL_ROOT:-$HOME/.local}"
     RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo install --locked --path . --root "$root" --bin streams --force
 
+# Install the shared Streams agent skill into AGENTS_SKILLS_DIR (default ~/.agents/skills)
+install-skill:
+    #!/usr/bin/env sh
+    set -eu
+    dir="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}/streams"
+    if [ -L "$dir" ]; then
+      echo "Leaving existing skill symlink in place: $dir -> $(readlink "$dir")"
+      exit 0
+    fi
+    rm -rf "$dir"
+    mkdir -p "$dir/references"
+    cp skills/streams/SKILL.md "$dir/"
+    cp skills/streams/references/*.md "$dir/references/"
+
 # Install the herdr-app Streams mod into HERDR_APP_HOME without modifying layouts
 install-herdr-app-mod:
     #!/usr/bin/env sh
@@ -108,16 +122,20 @@ install-agy-plugin:
     set -eu
     dir="${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/streams"
     rm -rf "$dir"
-    mkdir -p "$dir/scripts" "$dir/lib" "$dir/skills/streams/references"
+    mkdir -p "$dir/scripts" "$dir/lib" "$dir/skills"
     cp integrations/agy-plugin/plugin.json integrations/agy-plugin/hooks.json "$dir/"
     cp integrations/agy-plugin/scripts/*.mjs "$dir/scripts/"
     cp integrations/agy-plugin/lib/*.mjs "$dir/lib/"
-    cp skills/streams/SKILL.md "$dir/skills/streams/"
-    cp skills/streams/references/*.md "$dir/skills/streams/references/"
+    cp -R integrations/agy-plugin/skills/* "$dir/skills/"
     chmod +x "$dir/scripts/"*.mjs
     if command -v agy >/dev/null 2>&1; then
       agy plugin validate "$dir"
     fi
 
-# Install the streams CLI binary and herdr-app mod
-install: install-cli install-herdr-app-mod
+# Install the streams CLI, shared skill, herdr-app mod, and (when present) agy plugin
+install: install-cli install-skill install-herdr-app-mod
+    #!/usr/bin/env sh
+    set -eu
+    if command -v agy >/dev/null 2>&1 || [ -d "${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}" ]; then
+      just install-agy-plugin
+    fi

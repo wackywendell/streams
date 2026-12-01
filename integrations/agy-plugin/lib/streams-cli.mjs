@@ -54,20 +54,33 @@ export function createProcessRunner(env = process.env) {
           ? env.HC_BIN_PATH || "hc"
           : program;
     return new Promise((resolve, reject) => {
+      const isolateGroup = process.platform !== "win32";
       const child = spawn(executable, args, {
         cwd: options.cwd,
         env: { ...env, ...(options.env ?? {}) },
+        detached: isolateGroup,
         stdio: ["pipe", "pipe", "pipe"],
       });
       let stdout = "";
       let stderr = "";
       let settled = false;
       let killTimer;
+      const sendSignal = (sig) => {
+        if (isolateGroup && Number.isInteger(child.pid) && child.pid > 0) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            // Fall back to signalling direct child PID.
+          }
+        }
+        child.kill(sig);
+      };
       const terminate = () => {
         if (child.killed || child.exitCode !== null || child.signalCode !== null) return;
-        child.kill("SIGTERM");
+        sendSignal("SIGTERM");
         killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          if (child.exitCode === null && child.signalCode === null) sendSignal("SIGKILL");
         }, 500);
         killTimer.unref?.();
       };
