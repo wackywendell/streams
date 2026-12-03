@@ -5,8 +5,19 @@ import { join } from "node:path";
 import test from "node:test";
 import { createAgyCliGenerator } from "../lib/agy-infer.mjs";
 import { ConversationStateStore } from "../lib/lock.mjs";
-import { buildSessionReportEdit, buildStreamReportEdit } from "../lib/prompts.mjs";
+import {
+  buildInferenceTask,
+  buildSessionReportEdit,
+  buildStreamReportEdit,
+} from "../lib/prompts.mjs";
 import { runAgyReport, runSessionStart } from "../lib/workflow.mjs";
+import {
+  SESSION_FIELD_DESCRIPTIONS,
+  buildSessionEditingPrompt,
+  buildTaskSystemPrompt,
+  sessionTitlePrompt,
+  streamTitlePrompt,
+} from "../../../prompts/reporting.mjs";
 
 function makeConfig(overrides = {}) {
   return {
@@ -407,4 +418,45 @@ test("runSessionStart labels terminal, resumes parked session, and syncs title",
   assert.ok(cli.calls.some(([name, sKey, stKey]) => name === "writeSessionLabel" && sKey === "h1/agy/conv-s" && stKey === "h1/st-1"));
   assert.ok(cli.calls.some(([name, id, action]) => name === "markLifecycle" && id === "conv-s" && action === "resume"));
   assert.deepEqual(synced, [["conv-s", "Resumed Lane"]]);
+});
+
+test("agy prompts come directly from shared prompts/reporting.mjs (aligned with Pi)", () => {
+  const catalog = {
+    stream: {
+      id: "st-1",
+      title: { text: "Streams", manual: false },
+      goal: { text: "Track work", short: "Track work", manual: false },
+    },
+    session: {
+      id: "conv-1",
+      title: { text: "Shared Prompts", manual: false },
+      status: "active",
+      recap: null,
+      next: null,
+      directory: { path: "/repo/streams", repository: { root: "/repo/streams", branch: "main" } },
+      references: {},
+    },
+    naming: { stream: "automatic", session: "automatic" },
+  };
+
+  const sessionTask = buildInferenceTask({
+    type: "session",
+    catalog,
+    messages: [{ role: "user", text: "Share prompts" }],
+  });
+  assert.ok(sessionTask.prompt.includes(buildSessionEditingPrompt({ outputMode: "json" })));
+  assert.ok(sessionTask.prompt.includes(sessionTitlePrompt));
+  assert.equal(sessionTask.schema.properties.changes.properties.status.description, SESSION_FIELD_DESCRIPTIONS.status);
+
+  const streamTask = buildInferenceTask({ type: "stream", catalog, messages: [] });
+  assert.ok(streamTask.prompt.includes(streamTitlePrompt));
+
+  // Verify Pi tool-mode output retains record_card phrasing while sharing the same rules.
+  const piSessionPrompt = buildTaskSystemPrompt("session", {
+    allowed: ["title", "status", "recap", "next"],
+    outputMode: "tool",
+  });
+  assert.ok(piSessionPrompt.includes("Call record_card exactly once matching its schema."));
+  assert.ok(piSessionPrompt.includes("Read Recap and Next together before calling record_card."));
+  assert.ok(piSessionPrompt.includes(sessionTitlePrompt));
 });

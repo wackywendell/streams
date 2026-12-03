@@ -126,6 +126,7 @@ install-agy-plugin:
     cp integrations/agy-plugin/plugin.json integrations/agy-plugin/hooks.json "$dir/"
     cp integrations/agy-plugin/scripts/*.mjs "$dir/scripts/"
     cp integrations/agy-plugin/lib/*.mjs "$dir/lib/"
+    cp prompts/reporting.mjs "$dir/lib/reporting-prompts.mjs"
     cp -R integrations/agy-plugin/skills/* "$dir/skills/"
     chmod +x "$dir/scripts/"*.mjs
     if command -v agy >/dev/null 2>&1; then
