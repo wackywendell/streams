@@ -506,6 +506,7 @@ test("opening_reuses_a_running_session", async () => {
     "run",
     "--bg",
     "--no-parent",
+    "--keep",
     "--cwd",
     "/work/b",
     "--label",
@@ -2132,6 +2133,7 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
 
     const hcCall = calls.find((c) => c.bin === "hc");
     assert.equal(hcCall?.on, null);
+    assert.ok(hcCall.args.includes("--keep"));
     assert.ok(hcCall.args.includes("--on"));
     assert.equal(hcCall.args[hcCall.args.indexOf("--on") + 1], "retriever");
     assert.ok(hcCall.args.includes(`${LABEL_HERDR_SPACE}=sp-rem-1`));

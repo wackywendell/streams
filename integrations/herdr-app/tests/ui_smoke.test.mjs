@@ -31,6 +31,7 @@ function makeNode(tag, initial = {}) {
     _children: [],
     handlers: {},
     props: { ...initial },
+    calls: [],
   };
   const proxy = new Proxy(node, {
     get(target, prop) {
@@ -46,6 +47,7 @@ function makeNode(tag, initial = {}) {
       if (prop === "on_hover") return (fn) => { target.handlers.hover = fn; return proxy; };
       if (prop in target) return target[prop];
       return (...args) => {
+        target.calls.push([prop, ...args]);
         // Execute hover/style callback builders so any ReferenceError inside them fires too.
         if (prop === "hover" && typeof args[0] === "function") {
           args[0](proxy);
@@ -173,6 +175,7 @@ const {
   resetRuntimeStateForTest,
 } = await import("../runtime.js");
 const { icon, statusStyle } = await import("../ui.js");
+const { programInk } = await import("../frame.js");
 const { LABEL_SESSION, LABEL_STREAM } = await import("../state.js");
 
 function makeCx() {
@@ -446,5 +449,105 @@ test("UI helpers: paneFrame (real layout + hidden/stack), icon tint, statusStyle
   mockEnv.panes = [];
   mockEnv.focused = { agent: "t-agent-block" };
   assert.equal(collectSnapshot().focusedTerminal, "t-agent-block");
+  resetRuntimeStateForTest();
+});
+
+test("UI smoke: fallback timer skips hidden windows and frame respects program_background", async () => {
+  resetRuntimeStateForTest();
+
+  // 1. Sidebar fallback timer respects herdrWindow()?.visible === false.
+  let timerCb = null;
+  let observeCalls = 0;
+  const origObserve = coordinator.observe.bind(coordinator);
+  coordinator.observe = async () => {
+    observeCalls += 1;
+  };
+  try {
+    mockEnv.spaces = [{ id: "sp1", machine: null, active: true, tabs: [{ id: "tab1", active: true }] }];
+    mockEnv.panes = [];
+    mockEnv.terminals = [];
+    mockEnv.agents = [];
+    mockEnv.focused = null;
+    mockEnv.layout = { id: "root", type: "row", children: [] };
+    mockEnv.props = { label: "Streams" };
+    mockEnv.window = { active: false, visible: false };
+
+    const cx = {
+      ...makeCx(),
+      timer: {
+        every: (_ms, cb) => {
+          timerCb = cb;
+          return { cancel() {} };
+        },
+      },
+    };
+    const sidebar = new StreamsMod();
+    sidebar.init(mockEnv.props, cx);
+    await new Promise((r) => setTimeout(r, 0));
+    const afterInit = observeCalls;
+    assert.ok(timerCb, "sidebar should register STALE_FALLBACK_MS timer");
+
+    // Hidden window -> timer tick is a no-op.
+    timerCb(cx);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(observeCalls, afterInit);
+
+    // Visible window -> timer tick triggers forced observe.
+    mockEnv.window = { active: false, visible: true };
+    timerCb(cx);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(observeCalls, afterInit + 1);
+
+    // Older Herdr without `visible` field -> treated as visible.
+    mockEnv.window = { active: true };
+    timerCb(cx);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(observeCalls, afterInit + 2);
+
+    await sidebar.close();
+  } finally {
+    coordinator.observe = origObserve;
+  }
+
+  // 2. programInk computes contrasting ink for dark/light backgrounds and falls back on invalid values.
+  const base = { foreground: "#eee", muted: "#aaa", dim: "#777", hover: "#222", accent: "#4af", ansi2: "#4d4" };
+  const onBlack = programInk(base, "#000000");
+  assert.equal(onBlack.foreground, "#ffffff");
+  const onWhite = programInk(base, "#ffffff");
+  assert.equal(onWhite.foreground, "#000000");
+  assert.equal(programInk(base, "not-a-color"), base);
+
+  // 3. renderFrame omits bg and border when program_background is set, and draws them when null.
+  mockEnv.layout = {
+    id: "root",
+    type: "block",
+    content: { tab: "active", pane: { header: { position: "top", program_background: true } } },
+  };
+  mockEnv.props = { pane: "p1", terminal: "t1" };
+  mockEnv.panes = [
+    {
+      pane: "p1",
+      tab: "tab1",
+      terminal: "t1",
+      focused: true,
+      cwd: "/Users/test/repo",
+      program: { key: "vim", name: "vim" },
+      program_background: "#000000",
+    },
+  ];
+  const frame = new StreamsMod();
+  const cx = makeCx();
+  frame.init(mockEnv.props, cx);
+  const optedIn = frame.render(cx);
+  assert.equal(optedIn.calls.some(([m]) => m === "bg"), false);
+  assert.equal(optedIn.calls.some(([m]) => m === "border_b" || m === "border_t"), false);
+
+  mockEnv.panes[0].program_background = null;
+  const standard = frame.render(cx);
+  assert.equal(standard.calls.some(([m]) => m === "bg"), true);
+  assert.equal(standard.calls.some(([m]) => m === "border_b"), true);
+
+  await frame.close();
+  mockEnv.window = { active: true };
   resetRuntimeStateForTest();
 });

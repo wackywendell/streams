@@ -30,6 +30,43 @@ import {
 } from "./runtime.js";
 import { icon, statusStyle, referenceIcon } from "./ui.js";
 
+export function programInk(baseTheme, background) {
+  if (typeof background !== "string" || !/^#[0-9a-fA-F]{6}$/.test(background)) {
+    return baseTheme;
+  }
+  const rgb = [1, 3, 5].map((i) => parseInt(background.slice(i, i + 2), 16));
+  const linear = (channel) => {
+    const srgb = channel / 255;
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  const light = 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+  const black = (light + 0.05) / 0.05;
+  const white = 1.05 / (light + 0.05);
+  const ink = black >= white ? 0 : 255;
+  const mix = (weight) =>
+    "#" +
+    rgb
+      .map((channel) =>
+        Math.round(channel + (ink - channel) * weight)
+          .toString(16)
+          .padStart(2, "0")
+      )
+      .join("");
+  const foreground = mix(1);
+  return {
+    ...baseTheme,
+    foreground,
+    muted: foreground,
+    dim: mix(0.78),
+    hover: mix(0.12),
+    accent: foreground,
+    ansi2: foreground,
+    working: foreground,
+    blocked: foreground,
+    done: foreground,
+  };
+}
+
 function paneButton(t, id, iconName, command, args) {
   return div()
     .id(id)
@@ -45,7 +82,7 @@ function paneButton(t, id, iconName, command, args) {
 }
 
 export function renderFrame(view, cx) {
-  const t = theme();
+  const baseTheme = theme();
   const rawProps = props() ?? {};
   const allPanes = panes();
   const p = allPanes.find(
@@ -61,6 +98,8 @@ export function renderFrame(view, cx) {
 
   const pane = p.pane;
   const bottom = paneFrame(layout())?.header?.position === "bottom";
+  const programBg = p.program_background ?? null;
+  const t = programBg ? programInk(baseTheme, programBg) : baseTheme;
 
   if (p.mod === "streams") {
     return h_flex()
@@ -140,10 +179,13 @@ export function renderFrame(view, cx) {
     .px(10)
     .gap(8)
     .items_center()
-    .bg(t.background)
-    .when(bottom, (el) => el.border_t(1))
-    .when(!bottom, (el) => el.border_b(1))
-    .border_color(t.border)
+    .when(!programBg, (el) =>
+      el
+        .bg(t.background)
+        .when(bottom, (b) => b.border_t(1))
+        .when(!bottom, (b) => b.border_b(1))
+        .border_color(t.border)
+    )
     .text_size(12)
     .on_hover((hovered, hoverCx) => {
       view.hovered = hovered;

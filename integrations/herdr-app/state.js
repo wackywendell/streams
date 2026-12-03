@@ -2199,6 +2199,7 @@ export class StreamsCoordinator {
         "run",
         "--bg",
         "--no-parent",
+        "--keep",
         ...(targetMachine ? ["--on", targetMachine] : []),
         "--cwd",
         cwd,

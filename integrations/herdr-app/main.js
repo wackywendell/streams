@@ -3,7 +3,7 @@
 
 import { View } from "gpui-kit";
 import { ScrollHandle, InputState } from "gpui-base";
-import { props, checking } from "herdr";
+import { props, checking, window as herdrWindow } from "herdr";
 import { STALE_FALLBACK_MS, resolveRole } from "./state.js";
 import {
   registerSidebarMount,
@@ -125,6 +125,7 @@ export default class StreamsMod extends View {
     }
     if (role === "sidebar" && cx?.timer?.every) {
       this._timerTask = cx.timer.every(STALE_FALLBACK_MS, (timerCx) => {
+        if (herdrWindow()?.visible === false) return;
         scheduleObserve(this, timerCx, collectSnapshot(), { force: true });
       });
     }

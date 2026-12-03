@@ -26,6 +26,7 @@ import {
 } from "./state.js";
 
 let lastWindowActive = false;
+let lastWindowVisible = true;
 let lastScheduledObsKey = null;
 let lastTabRenameAttempt = null;
 let mountedSidebars = 0;
@@ -212,6 +213,7 @@ export function collectSnapshot() {
 
 export function resetRuntimeStateForTest() {
   lastWindowActive = false;
+  lastWindowVisible = true;
   lastScheduledObsKey = null;
   lastTabRenameAttempt = null;
   mountedSidebars = 0;
@@ -246,9 +248,13 @@ export function scheduleObserve(view, cx, snap, opts = {}) {
   const force = typeof opts === "boolean" ? opts : Boolean(opts?.force);
   const live = typeof opts === "object" ? opts?.live ?? null : null;
   syncConfiguredBin();
-  const isWinActive = Boolean(herdrWindow()?.active);
+  const win = herdrWindow();
+  const isWinActive = Boolean(win?.active);
   const windowActivated = isWinActive && !lastWindowActive;
   lastWindowActive = isWinActive;
+  const isWinVisible = win?.visible !== false;
+  const windowRevealed = isWinVisible && !lastWindowVisible;
+  lastWindowVisible = isWinVisible;
   const obsKey = coordinator.peekObservationKey(snap, live);
   const stale =
     coordinator.staleFallbackMs > 0 &&
@@ -256,7 +262,7 @@ export function scheduleObserve(view, cx, snap, opts = {}) {
     Date.now() - coordinator.lastCompletedAt >= coordinator.staleFallbackMs;
   if (
     !force &&
-    !(windowActivated && stale) &&
+    !((windowActivated || windowRevealed) && stale) &&
     obsKey === lastScheduledObsKey &&
     (coordinator.lastCompletedAt > 0 ||
       coordinator.readError ||
