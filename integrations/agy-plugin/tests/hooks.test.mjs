@@ -336,9 +336,13 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
   }
 });
 
-test("agy plugin bundles status, report, and name skills without duplicating /streams:streams", () => {
+test("agy plugin bundles status, report, and name skills and Streams artifacts rule without duplicating /streams:streams", () => {
   for (const name of ["status", "report", "name"]) {
     assert.equal(existsSync(join(PLUGIN_ROOT, "skills", name, "SKILL.md")), true);
   }
   assert.equal(existsSync(join(PLUGIN_ROOT, "skills", "streams")), false);
+  const rulePath = join(PLUGIN_ROOT, "rules", "AGENTS.md");
+  assert.equal(existsSync(rulePath), true);
+  const rule = readFileSync(rulePath, "utf8");
+  assert.match(rule, /streams artifact write/);
 });

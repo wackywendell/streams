@@ -122,12 +122,13 @@ install-agy-plugin:
     set -eu
     dir="${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/streams"
     rm -rf "$dir"
-    mkdir -p "$dir/scripts" "$dir/lib" "$dir/skills"
+    mkdir -p "$dir/scripts" "$dir/lib" "$dir/skills" "$dir/rules"
     cp integrations/agy-plugin/plugin.json integrations/agy-plugin/hooks.json "$dir/"
     cp integrations/agy-plugin/scripts/*.mjs "$dir/scripts/"
     cp integrations/agy-plugin/lib/*.mjs "$dir/lib/"
     cp prompts/reporting.mjs "$dir/lib/reporting-prompts.mjs"
     cp -R integrations/agy-plugin/skills/* "$dir/skills/"
+    cp integrations/agy-plugin/rules/*.md "$dir/rules/"
     chmod +x "$dir/scripts/"*.mjs
     if command -v agy >/dev/null 2>&1; then
       agy plugin validate "$dir"
