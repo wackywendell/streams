@@ -498,7 +498,11 @@ impl App {
                 })?;
                 Ok(Output::raw_bytes(bytes))
             }
-            DocumentCommand::View { session, path } => {
+            DocumentCommand::View {
+                session,
+                path,
+                mode,
+            } => {
                 if json_mode {
                     return Err(CliError::Usage(
                         "session document view takes over the terminal and does not support --json"
@@ -508,12 +512,11 @@ impl App {
                 let opened = application::open_records(&self.config)?;
                 let session = select::select_session(&opened, &session)?;
                 let file = locate_available_document(opened.host().as_str(), &session, &path)?;
-                pager::view_file(
+                let effective_mode = pager::resolve_viewer_mode(
+                    mode.as_deref(),
                     opened.settings().herdr.viewer_mode,
-                    &self.environment,
-                    &self.cwd,
-                    &file,
                 )?;
+                pager::view_file(effective_mode, &self.environment, &self.cwd, &file)?;
                 Ok(Output::silent())
             }
         }

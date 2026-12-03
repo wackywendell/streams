@@ -455,7 +455,7 @@ export function renderSidebar(view, cx) {
     const isArtifact = item.kind === "artifact";
     const copyLabel = isDoc ? "Copy path" : isArtifact ? "Copy artifact key" : "Copy URL";
     const items = [];
-    if (isDoc) {
+    if (isDoc || isArtifact) {
       items.push({
         id: "open-editor",
         label: "Open in editor",
@@ -474,6 +474,7 @@ export function renderSidebar(view, cx) {
               activeTabId: snapNow.activeTabId,
               targetPaneId,
               mode: "editor",
+              getPanes: panes,
               run,
               openOverlay,
               openUrl: (u) => asyncCx?.open_url?.(u),
@@ -599,6 +600,7 @@ export function renderSidebar(view, cx) {
                             activeSpaceId: clickedSpaceId,
                             activeTabId: clickedTabId,
                             targetPaneId,
+                            getPanes: panes,
                             run,
                             openOverlay,
                             openUrl: (u) => asyncCx.open_url(u),

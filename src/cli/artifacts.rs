@@ -14,7 +14,6 @@ use streams::{
     },
     artifacts::MAX_CONTENT_BYTES,
     file_store::records::{relative_artifact_path, relative_record_path},
-    runtime,
     storage::records::RecordAddress,
 };
 
@@ -33,7 +32,9 @@ impl App {
                 output,
             } => self.artifact_list(session, stream, output),
             ArtifactCommand::Read { artifact } => self.artifact_read(&artifact, json_mode),
-            ArtifactCommand::View { artifact } => self.artifact_view(&artifact, json_mode),
+            ArtifactCommand::View { artifact, mode } => {
+                self.artifact_view(&artifact, mode.as_deref(), json_mode)
+            }
             ArtifactCommand::Write {
                 name,
                 session,
@@ -114,7 +115,12 @@ impl App {
         Ok(Output::raw_bytes(read.content.into_bytes()))
     }
 
-    fn artifact_view(&self, selector: &str, json_mode: bool) -> Result<Output> {
+    fn artifact_view(
+        &self,
+        selector: &str,
+        mode_override: Option<&str>,
+        json_mode: bool,
+    ) -> Result<Output> {
         use std::io::IsTerminal;
         if json_mode {
             return Err(CliError::Usage(
@@ -136,9 +142,15 @@ impl App {
         }
         let key = select::select_artifact(&opened, selector)?;
         let read = read_artifact(opened.artifacts(), &key)?;
-        let program = runtime::launch::resolve_executable("less", &self.environment, &self.cwd)
-            .map_err(|_| CliError::message("less is unavailable"))?;
-        pager::show(&program, read.content.as_bytes(), "artifact")?;
+        let mode = pager::resolve_viewer_mode(mode_override, opened.settings().herdr.viewer_mode)?;
+        pager::view_bytes(
+            mode,
+            &self.environment,
+            &self.cwd,
+            &key.name,
+            read.content.as_bytes(),
+            "artifact",
+        )?;
         Ok(Output::silent())
     }
 

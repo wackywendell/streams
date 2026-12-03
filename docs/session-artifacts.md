@@ -117,17 +117,12 @@ descriptions dim. When all artifact rows fit alongside the progress, documents
 and links, each artifact will get one row with its description shortened to the
 available width. Otherwise artifacts will show only names in columns. Documents
 and compact artifacts will remain separate groups with shared column widths.
-Opening will use a Streams-owned read-only view with the same exact-target and
-stale-shortcut protections as document entries. An editor must not become another writer of artifact storage.
-Moving a Session will change the card's current Stream scope; complete references
-will still address older outputs.
+Opening uses a Streams-owned read-only view with the same exact-target and
+stale-shortcut protections as document entries. An editor must not become another writer of artifact storage: when `streams artifact view` opens in `editor` or `hunk` mode, it writes a read-only (`0o444`) copy into a private temporary directory (preserving the validated artifact filename for syntax highlighting) and removes it on exit so catalog artifact storage is never opened directly.
+Moving a Session changes the card's current Stream scope; complete references
+still address older outputs.
 
-Each activation will open a fresh read-only view of current content. Existing
-views will remain snapshots. Repeated opens may create extra tabs, but cannot
-silently reuse stale content. Refreshing an existing reader would need a control
-interface; content-based reuse would need an extra read and checks that the
-reader received the compared bytes. The user chose fresh views over adding
-that machinery.
+In the `herdr-app` native reference viewer, clicking an already-open artifact re-reads current bytes, refreshes that open viewer pane in place, and focuses it — avoiding duplicate panes without silently showing stale content. In terminal viewer modes (`editor`/`less`/`hunk`), `herdr-app` focuses the existing open viewer pane for that artifact (with snapshots remaining as opened until closed and reopened). Classic work-card activations continue opening a fresh read-only view.
 
 Pi will expose one `artifact` tool with write, read, list and delete actions.
 Content writes will accept exactly one of inline text or a source-file path and

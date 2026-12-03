@@ -102,13 +102,21 @@ install-herdr-app-mod:
       herdr-app check "$home/mods/streams"
     fi
 
-# Install the herdr-app Streams mod and standalone streams.json layout into HERDR_APP_HOME
+# Install the herdr-app Streams mod, streams-tabs helper mod, and standalone streams.json layout
 install-herdr-app: install-herdr-app-mod
     #!/usr/bin/env sh
     set -eu
     home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
-    mkdir -p "$home/layouts"
+    mkdir -p "$home/mods/streams-tabs" "$home/layouts"
+    rm -f "$home/mods/streams-tabs/"*.js "$home/mods/streams-tabs/"*.svg
+    cp integrations/herdr-app/streams-tabs/mod.json \
+       integrations/herdr-app/streams-tabs/*.js \
+       integrations/herdr-app/streams-tabs/*.svg \
+       "$home/mods/streams-tabs/"
     cp integrations/herdr-app/layouts/streams.json "$home/layouts/streams.json"
+    if command -v herdr-app >/dev/null 2>&1; then
+      herdr-app check "$home/mods/streams-tabs"
+    fi
 
 # Install the Antigravity CLI Streams plugin into AGY_PLUGINS_DIR (default ~/.gemini/config/plugins)
 install-agy-plugin:

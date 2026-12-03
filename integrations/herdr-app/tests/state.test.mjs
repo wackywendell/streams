@@ -29,6 +29,9 @@ import {
   unreadableNotice,
   hostStreamsEmptyMessage,
   formatRelativeAge,
+  sessionActivityTimestamp,
+  formatActivityTooltip,
+  referenceKey,
   findLivePaneForStream,
   findLivePaneForSession,
   sessionForFramePane,
@@ -700,7 +703,7 @@ test("references cover pr, issue, link, document, and artifact kinds and hide dr
     args: {
       direction: "right",
       pane: "p1",
-      argv: ["streams", "session", "document", "view", session.key, "docs/plan.md"],
+      argv: ["streams", "session", "document", "view", session.key, "docs/plan.md", "--mode", "editor"],
     },
   });
 
@@ -724,7 +727,7 @@ test("references cover pr, issue, link, document, and artifact kinds and hide dr
     args: {
       space: "sp1",
       name: "assessment.md",
-      argv: ["streams", "artifact", "view", `${session.key}/assessment.md`],
+      argv: ["streams", "artifact", "view", `${session.key}/assessment.md`, "--mode", "less"],
     },
   });
 });
@@ -907,7 +910,7 @@ test("findLivePaneForStream prefers target Space active Tab and indexLive counts
   assert.deepEqual(preferred, { pane: "p2", terminal: "t2", tab: "tab-active" });
 
   const sessPane = findLivePaneForSession({ sessionKey: "h1/pi/s1", panes, terminalList, agents });
-  assert.deepEqual(sessPane, { pane: "p1", terminal: "t1", tab: "tab-inactive" });
+  assert.deepEqual(sessPane, { pane: "p1", terminal: "t1", tab: "tab-inactive", agentSince: null });
 
   const shared = buildSharedTerminalMarks({ sessions, running: new Map([["t1", "h1/pi/s1"]]) });
   assert.deepEqual(shared.t1, statusToTerminalMark("done"));
@@ -4266,4 +4269,184 @@ test("agy (antigravity) terminals match h1/agy sessions, reject cross-harness st
   assert.equal(res.launched.length, 1);
   assert.equal(res.launched[0].session, sAgyParked.key);
   assert.equal(hcCalls.some((a) => a.includes("resume") && a.includes(sAgyParked.key)), true);
+});
+
+test("AgentInfo.since blends live recency into open Session ordering and cue metadata", () => {
+  const now = 1_700_000_600_000;
+  const sOlderCatalog = normalizeSession(
+    makeSessionJson({ id: "s1", title: "Older checkpoint, active agent", updated_at_ms: now - 30 * 60_000 })
+  );
+  const sNewerCatalog = normalizeSession(
+    makeSessionJson({ id: "s2", title: "Newer checkpoint, quiet agent", updated_at_ms: now - 5 * 60_000 })
+  );
+  const sNoSince = normalizeSession(
+    makeSessionJson({ id: "s3", title: "No agent since", updated_at_ms: now - 10 * 60_000 })
+  );
+
+  const live = indexLive(
+    {
+      panes: [
+        { pane: "p1", tab: "tab1", terminal: "t1", program: { key: "pi", agent: true } },
+        { pane: "p2", tab: "tab2", terminal: "t2", program: { key: "pi", agent: true } },
+        { pane: "p3", tab: "tab3", terminal: "t3", program: { key: "pi", agent: true } },
+      ],
+      terminalList: [
+        { id: "t1", labels: { [LABEL_SESSION]: sOlderCatalog.key, [LABEL_STREAM]: "h1/st1" } },
+        { id: "t2", labels: { [LABEL_SESSION]: sNewerCatalog.key, [LABEL_STREAM]: "h1/st1" } },
+        { id: "t3", labels: { [LABEL_SESSION]: sNoSince.key, [LABEL_STREAM]: "h1/st1" } },
+      ],
+      agents: [
+        { address: "t1", status: "working", since: now - 60_000, program: { key: "pi", agent: true } },
+        { address: "t2", status: "done", since: now - 15 * 60_000, program: { key: "pi", agent: true } },
+        { address: "t3", status: "done", since: null, program: { key: "pi", agent: true } },
+      ],
+    },
+    {}
+  );
+
+  // s1's live agent.since (1m ago) beats s1's catalog timestamp (30m ago) -> isLive: true.
+  const a1 = sessionActivityTimestamp(sOlderCatalog, live.paneBySession.get(sOlderCatalog.key));
+  assert.equal(a1.isLive, true);
+  assert.equal(a1.ms, now - 60_000);
+  assert.match(formatActivityTooltip(a1, now), /Live agent activity 1m ago \(catalog saved 30m ago\)/);
+
+  // s2's agent.since (15m ago) is older than catalog timestamp (5m ago) -> isLive: false.
+  const a2 = sessionActivityTimestamp(sNewerCatalog, live.paneBySession.get(sNewerCatalog.key));
+  assert.equal(a2.isLive, false);
+  assert.equal(a2.ms, sNewerCatalog.updated_at_ms);
+  assert.equal(formatActivityTooltip(a2, now), "");
+
+  // s3 has null since -> isLive: false, uses catalog timestamp.
+  const a3 = sessionActivityTimestamp(sNoSince, live.paneBySession.get(sNoSince.key));
+  assert.equal(a3.isLive, false);
+  assert.equal(a3.ms, sNoSince.updated_at_ms);
+
+  // Recent sort places s1 first (1m ago live), then s2 (5m ago catalog), then s3 (10m ago catalog).
+  const groups = groupStreamSessions([sOlderCatalog, sNewerCatalog, sNoSince], {
+    liveSessionKeys: live.liveSessionKeys,
+    agentSinceBySession: live.agentSinceBySession,
+    sort: "recent",
+  });
+  assert.deepEqual(
+    groups.find((g) => g.id === "open")?.sessions.map((s) => s.id),
+    ["s1", "s2", "s3"]
+  );
+});
+
+test("openReference deduplicates open panes, refreshes native viewers in place, and prunes closed panes", async () => {
+  let artifactBody = "# Version 1";
+  const coord = new StreamsCoordinator({
+    exec: async (_bin, args) => {
+      if (args[0] === "config") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            naming: { tab: true },
+            viewer: { mode: "native", placement: "pane-right" },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "artifact" && args[1] === "read") {
+        return { code: 0, stdout: artifactBody, stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const livePanes = [{ pane: "p1", tab: "tab1", terminal: "t1", focused: true }];
+  const runs = [];
+  const run = (cmd, args) => {
+    runs.push({ cmd, args });
+    if (cmd === "pane.split" && args.mod === "streams") {
+      livePanes.push({ pane: "p-native-1", tab: "tab1", terminal: null, mod: "streams", focused: true });
+    } else if (cmd === "pane.split" && args.argv) {
+      livePanes.push({ pane: "p-term-1", tab: "tab1", terminal: "t-viewer", focused: true });
+    }
+  };
+
+  const artRef = { kind: "artifact", key: "h1/pi/s1/report.md", title: "report.md", filename: "report.md" };
+  assert.equal(referenceKey(artRef), "artifact:h1/pi/s1/report.md");
+
+  // 1. First click in native mode splits a new viewer pane and records a viewerToken.
+  const first = await coord.openReference(artRef, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    getPanes: () => livePanes,
+    run,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].cmd, "pane.split");
+  const token = runs[0].args.props.viewerToken;
+  assert.ok(token);
+
+  // Simulate viewer.js mounting and registering its in-place update callback.
+  const updates = [];
+  coord.registerOpenViewer(token, {
+    livePanes,
+    update: (payload) => updates.push(payload),
+  });
+
+  // 2. Second click on same artifact re-reads fresh bytes, updates open viewer in place, and focuses pane (no split!).
+  artifactBody = "# Version 2";
+  const second = await coord.openReference(artRef, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    getPanes: () => livePanes,
+    run,
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.focused, true);
+  assert.equal(second.paneId, "p-native-1");
+  assert.equal(runs.length, 2);
+  assert.deepEqual(runs[1], { cmd: "pane.focus", args: { pane: "p-native-1" } });
+  assert.deepEqual(updates, [{ content: "# Version 2", truncated: false }]);
+
+  // 3. Explicit "Open in editor" uses terminal channel + `--mode editor`, opening a terminal pane instead of focusing native.
+  const ed1 = await coord.openReference(artRef, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    mode: "editor",
+    getPanes: () => livePanes,
+    run,
+  });
+  assert.equal(ed1.ok, true);
+  assert.equal(runs[2].cmd, "pane.split");
+  assert.deepEqual(runs[2].args.argv, ["streams", "artifact", "view", "h1/pi/s1/report.md", "--mode", "editor"]);
+  coord.syncOpenReferences(livePanes);
+
+  // 4. Repeat "Open in editor" focuses the open terminal pane instead of spawning a second editor.
+  const ed2 = await coord.openReference(artRef, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    mode: "editor",
+    getPanes: () => livePanes,
+    run,
+  });
+  assert.equal(ed2.ok, true);
+  assert.equal(ed2.focused, true);
+  assert.equal(ed2.paneId, "p-term-1");
+  assert.deepEqual(runs[3], { cmd: "pane.focus", args: { pane: "p-term-1" } });
+
+  // 5. Closing the native pane prunes the stale entry so the next click splits a fresh pane.
+  livePanes.splice(
+    livePanes.findIndex((p) => p.pane === "p-native-1"),
+    1
+  );
+  coord.unregisterOpenViewer(token);
+  const third = await coord.openReference(artRef, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    getPanes: () => livePanes,
+    run,
+  });
+  assert.equal(third.ok, true);
+  assert.equal(third.focused, undefined);
+  assert.equal(runs[4].cmd, "pane.split");
 });

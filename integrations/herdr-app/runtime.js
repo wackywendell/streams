@@ -17,6 +17,7 @@ import {
   exec,
   shared,
   setShared,
+  nextCommand,
   notify as herdrNotify,
 } from "herdr";
 import {
@@ -30,6 +31,7 @@ let lastWindowVisible = true;
 let lastScheduledObsKey = null;
 let lastTabRenameAttempt = null;
 let mountedSidebars = 0;
+const mountedFrames = new Set();
 
 const sidebarWaiters = new Set();
 const frameWaiters = new Set();
@@ -79,6 +81,96 @@ export function registerSidebarMount() {
 
 export function unregisterSidebarMount() {
   mountedSidebars = Math.max(0, mountedSidebars - 1);
+}
+
+export function registerFrameMount(view) {
+  if (view) mountedFrames.add(view);
+}
+
+export function unregisterFrameMount(view) {
+  if (view) mountedFrames.delete(view);
+}
+
+export function shouldHandleModCommand(view) {
+  if (!view) return false;
+  if (view._role === "sidebar") {
+    return isSidebarDrivingObserve();
+  }
+  if (view._role === "frame") {
+    if (isSidebarDrivingObserve()) return false;
+    const focusedPane = (() => {
+      try {
+        return focused()?.pane ?? null;
+      } catch {
+        return null;
+      }
+    })();
+    if (focusedPane && view._framePaneId === focusedPane) return true;
+    const hasFocusedFrame =
+      Boolean(focusedPane) &&
+      [...mountedFrames].some((v) => v._framePaneId === focusedPane);
+    if (hasFocusedFrame) return false;
+    const firstFrame = mountedFrames.values().next().value;
+    return firstFrame ? firstFrame === view : true;
+  }
+  return false;
+}
+
+export function toggleStreamsPanel(rawProps = {}) {
+  const root = (() => {
+    try {
+      return layout();
+    } catch {
+      return null;
+    }
+  })();
+  const panel = findNode(root, "panel");
+  const body = findNode(root, "panel-body");
+  if (!panel || !body) return false;
+  const children = Array.isArray(body.children) ? body.children : [];
+  const panelId =
+    rawProps?.panel_id ??
+    children.find((child) => child.content?.mod === "streams")?.id ??
+    "streams";
+  if (!children.some((child) => child.id === panelId)) return false;
+  if (panel.hidden || body.active !== panelId) {
+    run("layout.select", { id: "panel-body", child: panelId });
+    if (panel.hidden) {
+      run("layout.show", { id: "panel" });
+    }
+  } else {
+    run("layout.hide", { id: "panel" });
+  }
+  return true;
+}
+
+export function handleStreamsCommand(view, cx, command, rawProps = {}) {
+  if (command !== "toggle" && command !== "refresh") return false;
+  if (!shouldHandleModCommand(view)) return false;
+  if (command === "toggle") {
+    return toggleStreamsPanel(rawProps);
+  }
+  if (command === "refresh") {
+    scheduleObserve(view, cx, collectSnapshot(), { force: true });
+    return true;
+  }
+  return false;
+}
+
+export function startCommandLoop(view, cx, rawProps = {}) {
+  if (checking() || typeof nextCommand !== "function" || !cx?.spawn) return null;
+  return cx.spawn(async (asyncCx) => {
+    for (;;) {
+      let cmd;
+      try {
+        cmd = await nextCommand();
+      } catch {
+        return;
+      }
+      if (typeof cmd !== "string" || !cmd) return;
+      handleStreamsCommand(view, asyncCx, cmd, props() ?? rawProps);
+    }
+  });
 }
 
 export function isSidebarDrivingObserve() {
@@ -174,6 +266,7 @@ export function collectSnapshot() {
   const activeSpace = allSpaces.find((s) => s.active) ?? null;
   const activeTab = activeSpace?.tabs?.find((t) => t.active) ?? null;
   const allPanes = panes();
+  coordinator.syncOpenReferences(allPanes);
   const visibleTerminals = activeTab
     ? allPanes
         .filter((p) => p.tab === activeTab.id && p.terminal)
@@ -217,8 +310,10 @@ export function resetRuntimeStateForTest() {
   lastScheduledObsKey = null;
   lastTabRenameAttempt = null;
   mountedSidebars = 0;
+  mountedFrames.clear();
   sidebarWaiters.clear();
   frameWaiters.clear();
+  coordinator.openReferences.clear();
 }
 
 export function syncActiveTabName(snap) {

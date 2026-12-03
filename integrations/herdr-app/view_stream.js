@@ -6,6 +6,8 @@ import { run } from "herdr";
 import {
   unreadableNotice,
   formatRelativeAge,
+  sessionActivityTimestamp,
+  formatActivityTooltip,
   groupStreamSessions,
   sessionRowSubtitle,
 } from "./state.js";
@@ -308,6 +310,7 @@ export function renderStreamView({
             const liveSessionKeys = live.liveSessionKeys;
             const sessionGroups = groupStreamSessions(streamSessions, {
               liveSessionKeys,
+              agentSinceBySession: live.agentSinceBySession,
               currentSessionKey: currentSessKey,
               sort: view.sessionSort,
             });
@@ -463,7 +466,8 @@ export function renderStreamView({
                 )
                 .child(
                   (() => {
-                    const rowAge = formatRelativeAge(sess.updated_at_ms);
+                    const activity = sessionActivityTimestamp(sess, liveMatch);
+                    const rowAge = formatRelativeAge(activity.ms);
                     return h_flex()
                       .pl(18)
                       .h(18)
@@ -592,11 +596,25 @@ export function renderStreamView({
                                     })()
                                   )
                               : rowAge
-                                ? div()
-                                    .flex_none()
-                                    .text_size(10.5)
-                                    .text_color(t.dim)
-                                    .child(rowAge)
+                                ? activity.isLive
+                                  ? h_flex()
+                                      .id(`stream-session-age-live-${sess.id}`)
+                                      .flex_none()
+                                      .gap(4)
+                                      .items_center()
+                                      .tooltip(formatActivityTooltip(activity))
+                                      .child(div().size(4).rounded(99).bg(t.accent))
+                                      .child(
+                                        div()
+                                          .text_size(10.5)
+                                          .text_color(t.muted)
+                                          .child(rowAge)
+                                      )
+                                  : div()
+                                      .flex_none()
+                                      .text_size(10.5)
+                                      .text_color(t.dim)
+                                      .child(rowAge)
                                 : div()
                       );
                   })()

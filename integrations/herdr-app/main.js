@@ -8,16 +8,25 @@ import { STALE_FALLBACK_MS, resolveRole } from "./state.js";
 import {
   registerSidebarMount,
   unregisterSidebarMount,
+  registerFrameMount,
+  unregisterFrameMount,
   isSidebarDrivingObserve,
   waiterSetForRole,
   syncConfiguredBin,
   collectSnapshot,
   syncActiveTabName,
   scheduleObserve,
+  startCommandLoop,
 } from "./runtime.js";
 import { commitMove, commitRename } from "./popovers.js";
 import { renderFrame } from "./frame.js";
-import { syncViewerState, renderPopup, renderViewer } from "./viewer.js";
+import {
+  syncViewerState,
+  registerViewerPane,
+  unregisterViewerPane,
+  renderPopup,
+  renderViewer,
+} from "./viewer.js";
 import { renderSidebar } from "./sidebar.js";
 
 export default class StreamsMod extends View {
@@ -50,10 +59,17 @@ export default class StreamsMod extends View {
     this._subResolve = null;
     this._subWaiters = null;
     this._countedSidebar = false;
+    this._countedFrame = false;
+    this._framePaneId = null;
     this._observeTask = null;
     this._timerTask = null;
+    this._commandTask = null;
     this._editorState = null;
     this._viewerKey = null;
+    this._viewerToken = null;
+    this._viewerOverride = null;
+    this.viewerSoftWrap = false;
+    this.viewerShowSource = false;
     this.searchInput = null;
     this.renameInput = null;
     this.moveSearchInput = null;
@@ -87,6 +103,7 @@ export default class StreamsMod extends View {
 
     if (role === "viewer") {
       syncViewerState(this, rawProps);
+      registerViewerPane(this, rawProps, cx);
       return;
     }
     if (role !== "sidebar" && role !== "frame") {
@@ -100,7 +117,12 @@ export default class StreamsMod extends View {
     if (role === "sidebar") {
       registerSidebarMount();
       this._countedSidebar = true;
+    } else if (role === "frame") {
+      this._framePaneId = rawProps?.pane ?? null;
+      registerFrameMount(this);
+      this._countedFrame = true;
     }
+    this._commandTask = startCommandLoop(this, cx, rawProps);
 
     const waiterSet = waiterSetForRole(role);
     if (cx?.spawn) {
@@ -136,6 +158,13 @@ export default class StreamsMod extends View {
       this._countedSidebar = false;
       unregisterSidebarMount();
     }
+    if (this._countedFrame) {
+      this._countedFrame = false;
+      unregisterFrameMount(this);
+    }
+    this._framePaneId = null;
+    this._commandTask?.cancel?.();
+    this._commandTask = null;
     if (this._subResolve) {
       this._subWaiters?.delete(this._subResolve);
       this._subResolve = null;
@@ -153,6 +182,8 @@ export default class StreamsMod extends View {
     this.renameInput = null;
     this.moveSearchInput?.release?.();
     this.moveSearchInput = null;
+    unregisterViewerPane(this);
+    this._viewerOverride = null;
     this._editorState?.release?.();
     this._editorState = null;
     this._viewerKey = null;

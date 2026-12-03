@@ -116,22 +116,23 @@ Using the Unicode triple-wave symbol (`≋`) directly in `content.props.icon` re
 
 ### 4. Standalone Reference Layout & Installation Tasks
 
-`integrations/herdr-app/layouts/streams.json` will be added to the repository as a clean clone of Herdr's stock `main.json` (omitting `"preview"` just like `main.json` so Herdr's Settings screen draws its native theme-aware layout thumbnail) with only two changes:
-1. `pane.header.content` set to `{ "mod": "streams" }`.
-2. `panel-body.children` prepended with `{ "id": "streams", "type": "block", "content": { "mod": "streams", "props": { "label": "Streams", "icon": "≋" } } }`.
+`integrations/herdr-app/layouts/streams.json` is based on Herdr `0.1.19`'s stock `main.json` (`sheet` look, rounded workspace sheet, `veil: 0.15`, `focus_lone: false`, `header.program_background: true`, and Settings › Look `options`, omitting `"preview"` so Herdr draws its native theme-aware thumbnail) with three changes:
+1. `tabs.content` set to `{ "mod": "streams-tabs" }` (a minimal ~25-line layout-driven fork of `sheet-tabs` bundled in `integrations/herdr-app/streams-tabs/` so the standalone layout renders `panel-body.children` buttons such as `≋ Streams` without touching `shared("workspace.panels")`).
+2. `pane.header.content` set to `{ "mod": "streams" }`.
+3. `panel-body.children` including `{ "id": "streams", "type": "block", "content": { "mod": "streams", "props": { "label": "Streams", "icon": "≋" } } }` with `active: "streams"`.
 
-In `Justfile` (backed by `.tool-versions` and `.envrc`), installation is split into explicit recipes so mod installation never overwrites a user's personal or multi-package layout unless requested:
+In `Justfile` (backed by `.tool-versions` and `.envrc`), installation is split into explicit recipes so mod installation never overwrites a user's personal or multi-package layout or tab bar unless requested:
 - `just install-cli`: installs the release `streams` binary into `${STREAMS_INSTALL_ROOT:-~/.local}/bin/streams` via `cargo install --locked --path . --root "$root" --bin streams --force`.
-- `just install-herdr-app-mod`: copies `integrations/herdr-app/{mod.json,main.js,state.js}` into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/streams/`.
+- `just install-herdr-app-mod`: installs **only** `mods/streams/` (strictly tab-bar-agnostic, leaving custom layouts and custom tab-bar mods untouched).
 - `just install`: runs `install-cli` and `install-herdr-app-mod`.
-- `just install-herdr-app`: runs `install-herdr-app-mod` and also copies `integrations/herdr-app/layouts/streams.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/layouts/`.
+- `just install-herdr-app`: runs `install-herdr-app-mod` and also installs `mods/streams-tabs/` and `layouts/streams.json` into `${HERDR_APP_HOME:-~/.config/herdr-app}/`.
 
 
 ## Alternatives Considered
 
 ### 1. Ship a Forked `streams-tabs` Mod in the `streams` Repository
-- **Mechanism:** Clone Herdr's shipped `tabs` mod into `integrations/herdr-app/mods/streams-tabs/` and hardcode a `Streams` panel button next to `Files` and `Changes`.
-- **Rejected by author:** A forked tab-bar mod breaks composition whenever a user installs another package that also customizes the tab bar (such as a VCS package with its own menu hooks). Keeping `streams` confined to `mods/streams` (mounted in `pane.header` and `panel-body`) and declaring standard `label`/`icon` metadata on the `panel-body` block lets any layout-driven tab bar render the `Streams` button without conflict.
+- **Original decision:** Rejected hardcoding a `Streams` button in a forked tab bar because it breaks composition with custom tab-bar mods.
+- **Revised for standalone layout (`herdr-app 0.1.19`):** Because stock `sheet-tabs` still hardcodes only `"files"` and `"changes"`, standalone users selecting `layouts/streams.json` had no `Streams` toggle button in the top bar. Streams now bundles a minimal, **layout-driven** `streams-tabs` fork (reading `panel-body.children` generically rather than hardcoding `"streams"`) installed **only** by `just install-herdr-app`. `just install-herdr-app-mod` and `just install` remain strictly confined to `mods/streams/`, preserving composition for custom layouts and tab bars.
 
 ### 2. Require Explicit `role: "frame"` and `role: "sidebar"` Props in Layout JSON
 - **Mechanism:** Require layout authors to pass `"props": { "role": "frame" }` in `pane.header.content` and `"props": { "role": "sidebar" }` in `panel-body`.

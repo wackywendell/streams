@@ -2,13 +2,14 @@
 use super::{CliError, Result};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
 };
 use streams::{config::ViewerMode, runtime::launch::resolve_executable};
+use strum::VariantNames;
 #[allow(dead_code)]
 const DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 #[allow(dead_code)]
@@ -87,6 +88,64 @@ pub(super) fn show(program: &Path, content: &[u8], kind: &str) -> Result<()> {
         return Err(error.into());
     }
     Ok(())
+}
+
+/// Resolve an optional CLI `--mode` override against the configured `herdr.viewer.mode`.
+pub(super) fn resolve_viewer_mode(
+    override_mode: Option<&str>,
+    configured: ViewerMode,
+) -> Result<ViewerMode> {
+    match override_mode {
+        None => Ok(configured),
+        Some(raw) => raw.parse::<ViewerMode>().map_err(|_| {
+            CliError::Usage(format!(
+                "invalid viewer mode {raw:?}; expected one of: {}",
+                ViewerMode::VARIANTS.join(", ")
+            ))
+        }),
+    }
+}
+
+/// View in-memory bytes (e.g. a catalog artifact) in the configured terminal viewer.
+///
+/// For `less` / `native`, pipes directly to `less` without writing a temp file.
+/// For `editor` / `hunk`, materializes a read-only (`0o444`) copy inside a private
+/// `TempDir` preserving the validated filename for syntax highlighting so the editor
+/// can never mutate catalog artifact storage.
+pub(super) fn view_bytes(
+    mode: ViewerMode,
+    environment: &BTreeMap<String, String>,
+    cwd: &Path,
+    filename: &str,
+    content: &[u8],
+    kind: &str,
+) -> Result<()> {
+    match mode {
+        ViewerMode::Less | ViewerMode::Native => {
+            let program = resolve_executable("less", environment, cwd)
+                .map_err(|_| CliError::message("less is unavailable"))?;
+            show(&program, content, kind)
+        }
+        ViewerMode::Editor | ViewerMode::Hunk => {
+            let dir = tempfile::Builder::new()
+                .prefix("streams-artifact-")
+                .tempdir()?;
+            let safe_name = if !filename.is_empty()
+                && !filename.contains('/')
+                && !filename.contains('\\')
+                && filename != "."
+                && filename != ".."
+            {
+                filename
+            } else {
+                "artifact"
+            };
+            let file_path = dir.path().join(safe_name);
+            fs::write(&file_path, content)?;
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o444))?;
+            view_file(mode, environment, cwd, &file_path)
+        }
+    }
 }
 
 /// Open an existing regular file in the configured terminal viewer (`editor`, `less`, or `hunk`).
@@ -216,5 +275,80 @@ mod tests {
         );
         fs::set_permissions(&program, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(streams::runtime::launch::resolve_executable("pi", &environment, root).is_err());
+    }
+
+    #[test]
+    fn view_bytes_honors_editor_mode_with_readonly_named_temp_file() {
+        use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let out_file = root.join("editor-capture.txt");
+        let fake_editor = root.join("fake-editor");
+        let script = format!(
+            "#!/bin/sh\n\
+             target=\"$1\"\n\
+             if [ -w \"$target\" ]; then writable=writable; else writable=readonly; fi\n\
+             printf '%s\\n%s\\n' \"$(basename \"$target\")\" \"$writable\" > \"{}\"\n\
+             cat \"$target\" >> \"{}\"\n",
+            out_file.display(),
+            out_file.display(),
+        );
+        fs::write(&fake_editor, script).unwrap();
+        fs::set_permissions(&fake_editor, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = BTreeMap::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("EDITOR".into(), fake_editor.display().to_string()),
+        ]);
+        view_bytes(
+            ViewerMode::Editor,
+            &env,
+            root,
+            "findings.md",
+            b"# Hello artifact\n",
+            "artifact",
+        )
+        .unwrap();
+
+        let captured = fs::read_to_string(&out_file).unwrap();
+        assert_eq!(captured, "findings.md\nreadonly\n# Hello artifact\n");
+    }
+
+    #[test]
+    fn view_bytes_honors_less_mode_via_stdin_without_temp_file() {
+        use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let out_file = root.join("less-capture.txt");
+        let fake_less = root.join("less");
+        let script = format!("#!/bin/sh\ncat > \"{}\"\n", out_file.display());
+        fs::write(&fake_less, script).unwrap();
+        fs::set_permissions(&fake_less, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = BTreeMap::from([("PATH".into(), format!("{}:/usr/bin:/bin", root.display()))]);
+        view_bytes(
+            ViewerMode::Less,
+            &env,
+            root,
+            "notes.txt",
+            b"piped bytes",
+            "artifact",
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "piped bytes");
+    }
+
+    #[test]
+    fn resolve_viewer_mode_applies_override_or_configured_default() {
+        assert_eq!(
+            resolve_viewer_mode(None, ViewerMode::Native).unwrap(),
+            ViewerMode::Native
+        );
+        assert_eq!(
+            resolve_viewer_mode(Some("editor"), ViewerMode::Native).unwrap(),
+            ViewerMode::Editor
+        );
+        assert!(resolve_viewer_mode(Some("bogus"), ViewerMode::Editor).is_err());
     }
 }

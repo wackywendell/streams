@@ -29,6 +29,7 @@ import {
   observeNoticeToken,
   computeObservationKey,
   prepareNativeContent,
+  referenceKey,
   dispatchReferencePresentation,
   parseJsonSafe,
   extractCliError,
@@ -44,6 +45,24 @@ export * from "./projections.js";
  */
 const VALID_PREFERRED_VIEWS = new Set(["session", "stream", "all"]);
 const VALID_HOST_SCOPES = new Set(["local", "all"]);
+
+function resolveOpenReferencePaneId(entry, livePanes) {
+  if (!entry || !Array.isArray(livePanes)) return null;
+  if (entry.paneId) {
+    return livePanes.some((p) => p?.pane === entry.paneId) ? entry.paneId : null;
+  }
+  if (!entry.beforePaneIds) return null;
+  const candidates = livePanes.filter((p) => {
+    if (!p?.pane || entry.beforePaneIds.has(p.pane)) return false;
+    if (entry.expectedMod) return p.mod === entry.expectedMod;
+    return Boolean(p.terminal);
+  });
+  if (candidates.length === 0) return null;
+  const chosen = candidates.find((p) => p.focused) ?? candidates[candidates.length - 1];
+  entry.paneId = chosen.pane;
+  entry.beforePaneIds = null;
+  return entry.paneId;
+}
 
 export class StreamsCoordinator {
   constructor({
@@ -79,6 +98,9 @@ export class StreamsCoordinator {
       viewer_mode: "editor",
       viewer_placement: "pane-right",
     };
+
+    this.openReferences = new Map();
+    this._viewerTokenSeq = 0;
 
     this.readGeneration = 0;
     this._globalEpoch = 0;
@@ -1903,6 +1925,67 @@ export class StreamsCoordinator {
   }
 
   /**
+   * Bind pending open-reference pane IDs from a live `panes()` snapshot and prune closed panes.
+   */
+  syncOpenReferences(livePanes) {
+    if (!Array.isArray(livePanes) || this.openReferences.size === 0) return;
+    for (const [mapKey, entry] of this.openReferences) {
+      if (entry.paneId) {
+        if (!livePanes.some((p) => p?.pane === entry.paneId)) {
+          this.openReferences.delete(mapKey);
+        }
+      } else {
+        resolveOpenReferencePaneId(entry, livePanes);
+      }
+    }
+  }
+
+  /**
+   * Register a live native `viewer.js` pane instance so repeat clicks refresh its content in place.
+   */
+  registerOpenViewer(viewerToken, { update = null, livePanes = null } = {}) {
+    if (!viewerToken) return null;
+    for (const entry of this.openReferences.values()) {
+      if (entry.viewerToken === viewerToken) {
+        entry.update = update;
+        if (Array.isArray(livePanes)) {
+          resolveOpenReferencePaneId(entry, livePanes);
+        }
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Remove a native `viewer.js` pane instance from the open-reference registry on close.
+   */
+  unregisterOpenViewer(viewerToken) {
+    if (!viewerToken) return;
+    for (const [mapKey, entry] of this.openReferences) {
+      if (entry.viewerToken === viewerToken) {
+        this.openReferences.delete(mapKey);
+      }
+    }
+  }
+
+  /**
+   * Look up a currently open reference pane for `(channel, refKey)`, pruning stale entries.
+   */
+  findOpenReference(channel, refKey, livePanes) {
+    if (!refKey || !Array.isArray(livePanes)) return null;
+    const mapKey = `${channel}:${refKey}`;
+    const entry = this.openReferences.get(mapKey);
+    if (!entry) return null;
+    const paneId = resolveOpenReferencePaneId(entry, livePanes);
+    if (!paneId) {
+      this.openReferences.delete(mapKey);
+      return null;
+    }
+    return entry;
+  }
+
+  /**
    * Open a reference (URL, document, or artifact) directly using the public CLI commands.
    */
   async openReference(
@@ -1913,6 +1996,8 @@ export class StreamsCoordinator {
       targetPaneId = null,
       mode = null,
       placement = null,
+      panes = null,
+      getPanes = null,
       run,
       openUrl,
       openOverlay,
@@ -1937,6 +2022,18 @@ export class StreamsCoordinator {
     const effectivePlacement = placement ?? this.herdrConfig.viewer_placement ?? "pane-right";
     const title = reference.title ?? reference.filename ?? "";
     const filename = reference.filename ?? title;
+    const refKey = referenceKey(reference);
+    const readLivePanes = () => {
+      if (typeof getPanes === "function") {
+        try {
+          const current = getPanes();
+          if (Array.isArray(current)) return current;
+        } catch {
+          // Fall back to static panes snapshot
+        }
+      }
+      return Array.isArray(panes) ? panes : null;
+    };
 
     // 2. Documents and Artifacts.
     let readArgs = null;
@@ -1999,6 +2096,26 @@ export class StreamsCoordinator {
         this.reportActionError(`Could not open ${title || reference.kind}`, prepared.error);
         return { ok: false, error: prepared.error };
       }
+      const livePanesNow = readLivePanes();
+      if (effectivePlacement !== "floating" && refKey && livePanesNow) {
+        const existing = this.findOpenReference("native", refKey, livePanesNow);
+        if (existing?.paneId) {
+          existing.update?.({
+            content: prepared.content,
+            truncated: prepared.truncated,
+          });
+          run?.("pane.focus", { pane: existing.paneId });
+          this.actionError = null;
+          this.notifyViews();
+          return { ok: true, focused: true, paneId: existing.paneId };
+        }
+      }
+      const beforePaneIds =
+        effectivePlacement !== "floating" && refKey && livePanesNow
+          ? new Set(livePanesNow.map((p) => p?.pane).filter(Boolean))
+          : null;
+      const viewerToken =
+        effectivePlacement !== "floating" && refKey ? `rv-${++this._viewerTokenSeq}` : null;
       const outcome = dispatchReferencePresentation(
         {
           kind: "show_content",
@@ -2013,6 +2130,7 @@ export class StreamsCoordinator {
           activeTabId,
           targetPaneId,
           reference,
+          viewerToken,
           tabNaming: this.tabNaming,
           streamsBin: this.streamsBinFor(targetMachine),
           run,
@@ -2022,18 +2140,45 @@ export class StreamsCoordinator {
       if (!outcome.ok) {
         this.reportActionError(`Could not open ${title || reference.kind}`, outcome.error);
       } else {
+        if (refKey && viewerToken && beforePaneIds) {
+          this.openReferences.set(`native:${refKey}`, {
+            refKey,
+            channel: "native",
+            paneId: null,
+            beforePaneIds,
+            expectedMod: "streams",
+            viewerToken,
+            update: null,
+          });
+        }
         this.actionError = null;
         this.notifyViews();
       }
       return outcome;
     }
 
+    const livePanesNow = readLivePanes();
+    if (refKey && livePanesNow) {
+      const existing = this.findOpenReference("terminal", refKey, livePanesNow);
+      if (existing?.paneId) {
+        run?.("pane.focus", { pane: existing.paneId });
+        this.actionError = null;
+        this.notifyViews();
+        return { ok: true, focused: true, paneId: existing.paneId };
+      }
+    }
+
+    const launchArgs =
+      mode && runMode !== "native" ? [...viewArgs, "--mode", runMode] : viewArgs;
+    const beforePaneIds =
+      refKey && livePanesNow ? new Set(livePanesNow.map((p) => p?.pane).filter(Boolean)) : null;
+
     const outcome = dispatchReferencePresentation(
       {
         kind: "launch_command",
         placement: effectivePlacement,
         title,
-        args: viewArgs,
+        args: launchArgs,
       },
       {
         activeSpaceId,
@@ -2049,6 +2194,17 @@ export class StreamsCoordinator {
     if (!outcome.ok) {
       this.reportActionError(`Could not open ${title || reference.kind}`, outcome.error);
     } else {
+      if (refKey && beforePaneIds) {
+        this.openReferences.set(`terminal:${refKey}`, {
+          refKey,
+          channel: "terminal",
+          paneId: null,
+          beforePaneIds,
+          expectedMod: null,
+          viewerToken: null,
+          update: null,
+        });
+      }
       this.actionError = null;
       this.notifyViews();
     }

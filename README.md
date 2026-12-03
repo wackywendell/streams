@@ -250,7 +250,7 @@ Install the release `streams` CLI into `~/.local/bin/streams` and run `streams s
 just install
 ```
 
-For fast local iteration on JS/skill assets without rebuilding Rust, install individual components directly from the checkout: `just install-cli`, `just install-skill`, `just install-herdr-app-mod`, `just install-herdr-app` (mod + standalone layout), or `just install-agy-plugin`.
+For fast local iteration on JS/skill assets without rebuilding Rust, install individual components directly from the checkout: `just install-cli`, `just install-skill`, `just install-herdr-app-mod`, `just install-herdr-app` (mod + bundled layout-driven `streams-tabs` helper mod + standalone `streams.json` layout), or `just install-agy-plugin`.
 
 ### Classic Herdr work cards
 

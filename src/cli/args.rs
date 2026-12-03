@@ -472,6 +472,9 @@ pub(super) enum DocumentCommand {
         session: String,
         /// Relative document path key on the Session
         path: String,
+        /// Override herdr.viewer.mode for this invocation (editor, less, or hunk)
+        #[arg(long)]
+        mode: Option<String>,
     },
 }
 
@@ -501,6 +504,9 @@ pub(super) enum ArtifactCommand {
     View {
         /// Artifact key (HOST/HARNESS/ID/NAME or partial with leading parts omitted)
         artifact: String,
+        /// Override herdr.viewer.mode for this invocation (editor, less, or hunk)
+        #[arg(long)]
+        mode: Option<String>,
     },
 
     /// Write or update an artifact on a local Session

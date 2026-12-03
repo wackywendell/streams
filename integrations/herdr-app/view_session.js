@@ -3,7 +3,13 @@
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { effectiveSessionStatus, buildReferenceItems } from "./state.js";
+import {
+  effectiveSessionStatus,
+  buildReferenceItems,
+  formatRelativeAge,
+  sessionActivityTimestamp,
+  formatActivityTooltip,
+} from "./state.js";
 import { coordinator } from "./runtime.js";
 import {
   icon,
@@ -57,6 +63,10 @@ export function renderSessionView({
   const liveAgent = resolvedView.terminal
     ? snap.agents.find((a) => a.address === resolvedView.terminal) ?? null
     : null;
+  const sessionActivity = resolvedView.isUnopened
+    ? sessionActivityTimestamp(session)
+    : sessionActivityTimestamp(session, liveAgent);
+  const liveAgeLabel = sessionActivity.isLive ? formatRelativeAge(sessionActivity.ms) : "";
   const effectiveStatus = resolvedView.isUnopened
     ? session.status
     : effectiveSessionStatus(session, {
@@ -262,6 +272,18 @@ export function renderSessionView({
                         .child(
                           isSessionRenamePending ? `${session.title}…` : session.title
                         )
+                )
+                .when(!isRenamingSession && Boolean(liveAgeLabel), (row) =>
+                  row.child(
+                    h_flex()
+                      .id("session-header-age-live")
+                      .flex_none()
+                      .gap(4)
+                      .items_center()
+                      .tooltip(formatActivityTooltip(sessionActivity))
+                      .child(div().size(4).rounded(99).bg(t.accent))
+                      .child(div().text_size(10.5).text_color(t.muted).child(liveAgeLabel))
+                  )
                 )
                 .when(!isRenamingSession, (row) =>
                   row.child(

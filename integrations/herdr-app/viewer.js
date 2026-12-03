@@ -41,21 +41,25 @@ export function viewerLanguage(filename) {
 
 export function syncViewerState(view, rawProps) {
   const filename = rawProps?.filename ?? "";
-  const content = rawProps?.content ?? "";
-  const key = `${filename}\0${content}`;
+  const content = view._viewerOverride ? view._viewerOverride.content : (rawProps?.content ?? "");
+  const isMd = isMarkdownFilename(filename);
+  const showEditor = !isMd || Boolean(view.viewerShowSource);
+  const s = settings?.() ?? {};
+  const fontSize = typeof s.font_size === "number" && s.font_size > 0 ? s.font_size : 12;
+  const key = `${filename}\0${showEditor ? "editor" : "preview"}\0${fontSize}\0${content}`;
   if (view._viewerKey === key) return;
   view._editorState?.release?.();
   view._editorState = null;
   view._viewerKey = key;
-  if (!isMarkdownFilename(filename) && typeof content === "string") {
+  if (showEditor && typeof content === "string") {
     const t = theme();
-    const s = settings?.() ?? {};
     view._editorState = EditorState.new({
-      language: viewerLanguage(filename),
+      language: isMd ? "markdown" : viewerLanguage(filename),
       readonly: true,
+      soft_wrap: Boolean(view.viewerSoftWrap),
       value: content,
       font_family: s.font_family,
-      font_size: 12,
+      font_size: fontSize,
       syntax: {
         keyword: t.ansi5,
         string: t.ansi2,
@@ -64,9 +68,45 @@ export function syncViewerState(view, rawProps) {
         type: t.ansi3,
         number: t.ansi1,
         constant: t.ansi6,
+        heading: t.accent,
+        strong: t.foreground,
+        emphasis: t.ansi3,
+        code: t.ansi2,
+        quote: t.dim,
+        list: t.ansi4,
+        link: t.ansi6,
       },
     });
   }
+}
+
+export function registerViewerPane(view, rawProps, cx) {
+  if (rawProps?.overlay || !rawProps?.viewerToken) return;
+  view._viewerToken = rawProps.viewerToken;
+  const livePanes = (() => {
+    try {
+      return panes();
+    } catch {
+      return null;
+    }
+  })();
+  coordinator.registerOpenViewer(rawProps.viewerToken, {
+    livePanes,
+    update: ({ content, truncated }) => {
+      view._viewerOverride = {
+        content: content ?? "",
+        truncated: Boolean(truncated),
+      };
+      syncViewerState(view, props() ?? rawProps);
+      cx?.notify?.();
+    },
+  });
+}
+
+export function unregisterViewerPane(view) {
+  if (!view?._viewerToken) return;
+  coordinator.unregisterOpenViewer(view._viewerToken);
+  view._viewerToken = null;
 }
 
 export function renderPopup() {
@@ -130,10 +170,15 @@ export function renderViewer(view) {
   syncViewerState(view, rawProps);
   const title = rawProps.title || rawProps.filename || "Reference";
   const filename = rawProps.filename || "";
+  const content = view._viewerOverride ? view._viewerOverride.content : (rawProps.content ?? "");
+  const truncated = view._viewerOverride
+    ? Boolean(view._viewerOverride.truncated)
+    : Boolean(rawProps.truncated);
   const showFilename = Boolean(filename && filename !== title);
   const monoFont = settings()?.font_family ?? "JetBrains Mono";
   const overlayId = rawProps.overlay ?? null;
   const isMd = isMarkdownFilename(filename);
+  const showEditor = !isMd || Boolean(view.viewerShowSource);
 
   const frameHeader = paneFrame(layout())?.header;
   const hasOuterPaneHeader =
@@ -166,6 +211,7 @@ export function renderViewer(view) {
             targetPaneId,
             mode: "editor",
             ...(overlayId ? { placement: "pane-right" } : {}),
+            getPanes: panes,
             run,
             openOverlay,
             openUrl: (u) => asyncCx.open_url(u),
@@ -209,7 +255,59 @@ export function renderViewer(view) {
           )
         )
         .child(div().flex_1())
-        .when(Boolean(rawProps.truncated), (bar) =>
+        .when(isMd, (bar) =>
+          bar.child(
+            div()
+              .id("streams-viewer-md-toggle")
+              .flex_none()
+              .px(6)
+              .py(1)
+              .rounded(4)
+              .cursor_pointer()
+              .text_size(10.5)
+              .when(Boolean(view.viewerShowSource), (el) =>
+                el.bg(t.raised).text_color(t.foreground)
+              )
+              .when(!view.viewerShowSource, (el) => el.text_color(t.muted))
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(view.viewerShowSource ? "Show rendered Markdown" : "Show Markdown source")
+              .on_mouse_down((_e, downCx) => downCx.stop_propagation())
+              .on_click((_e, clickCx) => {
+                clickCx.stop_propagation();
+                view.viewerShowSource = !view.viewerShowSource;
+                syncViewerState(view, props() ?? rawProps);
+                clickCx.notify();
+              })
+              .child(view.viewerShowSource ? "Preview" : "Source")
+          )
+        )
+        .when(showEditor, (bar) =>
+          bar.child(
+            div()
+              .id("streams-viewer-wrap-toggle")
+              .flex_none()
+              .px(6)
+              .py(1)
+              .rounded(4)
+              .cursor_pointer()
+              .text_size(10.5)
+              .when(Boolean(view.viewerSoftWrap), (el) =>
+                el.bg(t.raised).text_color(t.foreground)
+              )
+              .when(!view.viewerSoftWrap, (el) => el.text_color(t.muted))
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(view.viewerSoftWrap ? "Disable line wrap" : "Wrap long lines")
+              .on_mouse_down((_e, downCx) => downCx.stop_propagation())
+              .on_click((_e, clickCx) => {
+                clickCx.stop_propagation();
+                view.viewerSoftWrap = !view.viewerSoftWrap;
+                view._editorState?.set_soft_wrap?.(view.viewerSoftWrap);
+                clickCx.notify();
+              })
+              .child("Wrap")
+          )
+        )
+        .when(truncated, (bar) =>
           bar
             .child(
               div()
@@ -247,13 +345,13 @@ export function renderViewer(view) {
         )
     )
     .child(
-      isMd
+      !showEditor
         ? v_flex()
             .flex_1()
             .min_h(0)
             .p(12)
             .child(
-              TextView.markdown("streams-md-viewer", rawProps.content ?? "")
+              TextView.markdown("streams-md-viewer", content)
                 .scrollable(true)
                 .selectable(true)
             )

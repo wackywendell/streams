@@ -17,10 +17,12 @@ const mockEnv = {
   focused: null,
   layout: null,
   window: { active: true },
+  settings: { font_family: "JetBrains Mono", font_size: 14 },
   shared: new Map(),
   runs: [],
   overlays: [],
   closedOverlays: [],
+  commandResolvers: [],
   exec: async () => ({ code: 0, stdout: JSON.stringify({ items: [], unreadable: [] }), stderr: "" }),
 };
 
@@ -103,7 +105,14 @@ registerHooks({
           export const ScrollHandle = { new: () => ({}) };
           export const Popover = { new: (id) => makeNode("popover", { id }).id(id) };
           export const Editor = { new: (st) => makeNode("editor", { st }) };
-          export const EditorState = { new: (opts) => ({ opts, release() {} }) };
+          export const EditorState = {
+            new: (opts) => ({
+              opts,
+              softWrap: Boolean(opts?.soft_wrap),
+              set_soft_wrap(v) { this.softWrap = Boolean(v); },
+              release() {},
+            }),
+          };
           export const TextView = { markdown: (id, md) => makeNode("markdown", { id, md }).id(id) };
           export const Input = { new: (st) => makeNode("input", { st }) };
           export const InputState = {
@@ -144,7 +153,7 @@ registerHooks({
             done: "#4d4", ansi1: "#f44", ansi2: "#4d4", ansi3: "#fa0", ansi4: "#48f",
             ansi5: "#c4f", ansi6: "#4dd",
           });
-          export const settings = () => ({ font_family: "JetBrains Mono" });
+          export const settings = () => mockEnv.settings;
           export const home = () => "/Users/test";
           export const layout = () => mockEnv.layout;
           export const window = () => mockEnv.window;
@@ -152,6 +161,8 @@ registerHooks({
           export const exec = (cmd, args, opts) => mockEnv.exec(cmd, args, opts);
           export const shared = (k) => mockEnv.shared.get(k);
           export const setShared = (k, v) => mockEnv.shared.set(k, v);
+          export const nextCommand = () =>
+            new Promise((resolve) => mockEnv.commandResolvers.push(resolve));
           export const notify = () => {};
         `,
       };
@@ -409,7 +420,8 @@ test("UI helpers: paneFrame (real layout + hidden/stack), icon tint, statusStyle
   const pf = paneFrame(realLayout.root ?? realLayout);
   assert.ok(pf, "paneFrame must find content.pane in layouts/streams.json");
   assert.equal(pf.header?.content?.mod, "streams");
-  assert.equal(pf.header?.position, "top");
+  assert.equal(pf.header?.program_background, true);
+  assert.equal(pf.header?.height, 32);
 
   // Hidden/inactive stack node must be ignored by paneFrame
   assert.equal(
@@ -549,5 +561,151 @@ test("UI smoke: fallback timer skips hidden windows and frame respects program_b
 
   await frame.close();
   mockEnv.window = { active: true };
+  resetRuntimeStateForTest();
+});
+
+test("command palette streams.toggle and streams.refresh deduplicate across sidebar and split frames", async () => {
+  resetRuntimeStateForTest();
+  mockEnv.runs = [];
+  mockEnv.commandResolvers = [];
+  mockEnv.spaces = [{ id: "sp1", active: true, tabs: [{ id: "tab1", active: true }] }];
+  mockEnv.panes = [
+    { pane: "p1", tab: "tab1", terminal: "t1", focused: true },
+    { pane: "p2", tab: "tab1", terminal: "t2", focused: false },
+  ];
+  mockEnv.focused = { pane: "p1" };
+  mockEnv.layout = {
+    id: "root",
+    type: "row",
+    children: [
+      {
+        id: "panel",
+        type: "column",
+        hidden: true,
+        children: [
+          {
+            id: "panel-body",
+            type: "stack",
+            active: "files",
+            children: [
+              { id: "files", type: "block", content: { mod: "files" } },
+              { id: "streams", type: "block", content: { mod: "streams", props: { label: "Streams", icon: "≋" } } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const deliverAll = async (cmd) => {
+    const waiters = mockEnv.commandResolvers.splice(0);
+    for (const resolve of waiters) resolve(cmd);
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  const origObserve = coordinator.observe.bind(coordinator);
+  let forcedRefreshes = 0;
+  coordinator.observe = async (opts) => {
+    if (opts?.force) forcedRefreshes += 1;
+    return null;
+  };
+
+  try {
+    const cx = makeCx();
+    mockEnv.props = { pane: "p1", terminal: "t1" };
+    const f1 = new StreamsMod();
+    f1.init(mockEnv.props, cx);
+    mockEnv.props = { pane: "p2", terminal: "t2" };
+    const f2 = new StreamsMod();
+    f2.init(mockEnv.props, cx);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Unknown command ("focus") is ignored cleanly.
+    await deliverAll("focus");
+    assert.equal(mockEnv.runs.length, 0);
+
+    // 1. Panel hidden with 2 split frames -> only focused frame runs layout.select + layout.show once!
+    await deliverAll("toggle");
+    assert.deepEqual(mockEnv.runs, [
+      { cmd: "layout.select", args: { id: "panel-body", child: "streams" } },
+      { cmd: "layout.show", args: { id: "panel" } },
+    ]);
+
+    // 2. Panel shown on streams with sidebar + 2 frames -> only sidebar runs layout.hide once!
+    mockEnv.runs = [];
+    mockEnv.layout.children[0].hidden = false;
+    mockEnv.layout.children[0].children[0].active = "streams";
+    mockEnv.props = { label: "Streams" };
+    const sidebar = new StreamsMod();
+    sidebar.init(mockEnv.props, cx);
+    await new Promise((r) => setTimeout(r, 0));
+    await deliverAll("toggle");
+    assert.deepEqual(mockEnv.runs, [{ cmd: "layout.hide", args: { id: "panel" } }]);
+
+    // 3. Refresh triggers forced observe once across all shown copies.
+    forcedRefreshes = 0;
+    await deliverAll("refresh");
+    assert.equal(forcedRefreshes, 1);
+
+    // 4. Layout without panel node is a clean no-op.
+    mockEnv.runs = [];
+    mockEnv.layout = { id: "root", type: "row", children: [] };
+    await deliverAll("toggle");
+    assert.deepEqual(mockEnv.runs, []);
+
+    await sidebar.close();
+    await f1.close();
+    await f2.close();
+  } finally {
+    coordinator.observe = origObserve;
+    mockEnv.commandResolvers = [];
+    resetRuntimeStateForTest();
+  }
+});
+
+test("native viewer matches settings font_size, toggles Markdown Source/Preview and Wrap, and streams.json parses cleanly", async () => {
+  resetRuntimeStateForTest();
+  mockEnv.settings = { font_family: "JetBrains Mono", font_size: 15 };
+  mockEnv.layout = JSON.parse(
+    readFileSync(new URL("../layouts/streams.json", import.meta.url), "utf8")
+  );
+  // Verify standalone streams.json uses v0.1.19 sheet layout, program_background, and streams-tabs.
+  const frameCfg = paneFrame(mockEnv.layout);
+  assert.equal(frameCfg?.header?.content?.mod, "streams");
+  assert.equal(frameCfg?.header?.program_background, true);
+  assert.match(JSON.stringify(mockEnv.layout), /"mod":"streams-tabs"/);
+
+  // Markdown reference starts in Preview (no Wrap button) and switches to Source (markdown Editor + Wrap).
+  mockEnv.props = {
+    kind: "reference-viewer",
+    title: "Plan",
+    filename: "plan.md",
+    content: "# Heading\n\nBody text",
+  };
+  const cx = makeCx();
+  const viewer = new StreamsMod();
+  viewer.init(mockEnv.props, cx);
+  let tree = viewer.render(cx);
+  assert.ok(findEl(tree, "streams-md-viewer"), "Markdown starts in Preview");
+  assert.ok(findEl(tree, "streams-viewer-md-toggle"), "Source/Preview toggle present");
+  assert.equal(findEl(tree, "streams-viewer-wrap-toggle"), null, "Wrap toggle hidden in Markdown preview");
+
+  // Click Source -> initializes readonly markdown EditorState at terminal font_size and shows Wrap toggle.
+  findEl(tree, "streams-viewer-md-toggle").handlers.click({}, cx);
+  tree = viewer.render(cx);
+  assert.equal(viewer._editorState?.opts?.language, "markdown");
+  assert.equal(viewer._editorState?.opts?.font_size, 15);
+  assert.equal(viewer._editorState?.opts?.readonly, true);
+  assert.equal(viewer._editorState?.softWrap, false);
+  assert.ok(viewer._editorState?.opts?.syntax?.heading);
+
+  const wrapBtn = findEl(tree, "streams-viewer-wrap-toggle");
+  assert.ok(wrapBtn, "Wrap toggle appears in Source editor");
+  wrapBtn.handlers.click({}, cx);
+  assert.equal(viewer.viewerSoftWrap, true);
+  assert.equal(viewer._editorState?.softWrap, true);
+
+  await viewer.close();
+  mockEnv.settings = { font_family: "JetBrains Mono", font_size: 14 };
   resetRuntimeStateForTest();
 });

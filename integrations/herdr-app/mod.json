@@ -1,1 +1,18 @@
-{ "place": "none", "title": "Streams" }
+{
+  "place": "none",
+  "title": "Streams",
+  "palette": [
+    {
+      "title": "Streams: Toggle panel",
+      "command": "streams.toggle",
+      "group": "Streams",
+      "words": "sidebar inspector panel"
+    },
+    {
+      "title": "Streams: Refresh",
+      "command": "streams.refresh",
+      "group": "Streams",
+      "words": "reload sync catalog"
+    }
+  ]
+}

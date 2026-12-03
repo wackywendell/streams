@@ -421,6 +421,12 @@ export function indexLive(
     }
   }
 
+  const agentByAddr = new Map();
+  for (const agent of agents ?? []) {
+    const addr = parseTerminalAddress(agent?.address)?.address;
+    if (addr && !agentByAddr.has(addr)) agentByAddr.set(addr, agent);
+  }
+
   const runningByTerm = runningSessionTerminals({
     terminalList,
     panes,
@@ -436,16 +442,27 @@ export function indexLive(
   };
 
   const paneBySession = new Map();
+  const agentSinceBySession = new Map();
   const openCountByStream = new Map();
   const liveSessionKeys = new Set();
   for (const [addr, sessionKey] of runningByTerm) {
     liveSessionKeys.add(sessionKey);
+    const agent = agentByAddr.get(addr) ?? null;
+    const agentSince =
+      typeof agent?.since === "number" && Number.isFinite(agent.since) && agent.since > 0
+        ? agent.since
+        : null;
+    if (agentSince !== null) {
+      const prevSince = agentSinceBySession.get(sessionKey) ?? 0;
+      if (agentSince > prevSince) agentSinceBySession.set(sessionKey, agentSince);
+    }
     const pane = paneByTerm.get(addr);
     if (pane && !paneBySession.has(sessionKey)) {
       paneBySession.set(sessionKey, {
         pane: pane.pane,
         terminal: addr,
         tab: pane.tab ?? null,
+        agentSince,
       });
     }
     const streamKey = streamKeyForTerm(addr, sessionKey);
@@ -508,6 +525,7 @@ export function indexLive(
     panesByTab,
     runningByTerm,
     paneBySession,
+    agentSinceBySession,
     openCountByStream,
     liveSessionKeys,
     savedTokensByTerm,
@@ -690,9 +708,55 @@ export function buildSharedTerminalMarks({ sessions, running, staleSessionKeys =
  * Within each group, rows sort by `recent` (most recent first, using `updated_at_ms` or CLI
  * recency order) or `alpha` (case-insensitive title A–Z).
  */
+/**
+ * Blend catalog `updated_at_ms` with live `AgentInfo.since` (epoch ms) so open Sessions reflect
+ * recent agent state transitions between checkpoints while signaling when the live timestamp is
+ * fresher than the last catalog write.
+ */
+export function sessionActivityTimestamp(session, liveEntry = null) {
+  const catalogMs =
+    typeof session?.updated_at_ms === "number" &&
+    Number.isFinite(session.updated_at_ms) &&
+    session.updated_at_ms > 0
+      ? session.updated_at_ms
+      : 0;
+  const rawSince =
+    typeof liveEntry === "number" ? liveEntry : liveEntry?.agentSince ?? liveEntry?.since ?? null;
+  const liveMs =
+    typeof rawSince === "number" && Number.isFinite(rawSince) && rawSince > 0 ? rawSince : null;
+  const isLive = Boolean(liveMs !== null && liveMs > catalogMs);
+  return {
+    ms: isLive ? liveMs : catalogMs,
+    isLive,
+    catalogMs,
+    liveMs,
+  };
+}
+
+/**
+ * Format a tooltip explaining a live-agent recency timestamp alongside the last catalog save.
+ */
+export function formatActivityTooltip(activity, now = Date.now()) {
+  if (!activity?.isLive || !activity.liveMs) return "";
+  const liveAge = formatRelativeAge(activity.liveMs, now);
+  const livePart =
+    liveAge === "now" ? "Live agent activity just now" : `Live agent activity ${liveAge} ago`;
+  if (activity.catalogMs > 0) {
+    const catAge = formatRelativeAge(activity.catalogMs, now);
+    const catPart = catAge === "now" ? "catalog saved just now" : `catalog saved ${catAge} ago`;
+    return `${livePart} (${catPart})`;
+  }
+  return livePart;
+}
+
 export function groupStreamSessions(
   sessions = [],
-  { liveSessionKeys = new Set(), currentSessionKey = null, sort = "recent" } = {}
+  {
+    liveSessionKeys = new Set(),
+    agentSinceBySession = null,
+    currentSessionKey = null,
+    sort = "recent",
+  } = {}
 ) {
   const buckets = {
     open: [],
@@ -722,8 +786,14 @@ export function groupStreamSessions(
           if (cmp !== 0) return cmp;
           return (a.sess.id ?? a.sess.key ?? "").localeCompare(b.sess.id ?? b.sess.key ?? "");
         }
-        const aTs = a.sess.updated_at_ms ?? 0;
-        const bTs = b.sess.updated_at_ms ?? 0;
+        const aTs = sessionActivityTimestamp(
+          a.sess,
+          agentSinceBySession?.get?.(a.sess.key) ?? null
+        ).ms;
+        const bTs = sessionActivityTimestamp(
+          b.sess,
+          agentSinceBySession?.get?.(b.sess.key) ?? null
+        ).ms;
         if (aTs !== bTs) return bTs - aTs;
         return a.index - b.index;
       })
@@ -1254,6 +1324,20 @@ export function prepareNativeContent(rawText) {
   };
 }
 
+/**
+ * Canonical key identifying a document or artifact reference for in-memory open-pane reuse.
+ */
+export function referenceKey(reference) {
+  if (!reference || typeof reference !== "object") return null;
+  if (reference.kind === "document" && reference.session && reference.path) {
+    return `document:${reference.session}:${reference.path}`;
+  }
+  if (reference.kind === "artifact" && reference.key) {
+    return `artifact:${reference.key}`;
+  }
+  return null;
+}
+
 export function dispatchReferencePresentation(
   result,
   {
@@ -1261,6 +1345,7 @@ export function dispatchReferencePresentation(
     activeTabId = null,
     targetPaneId = null,
     reference = null,
+    viewerToken = null,
     tabNaming = true,
     streamsBin = "streams",
     run,
@@ -1296,6 +1381,7 @@ export function dispatchReferencePresentation(
       content: result.content ?? "",
       truncated: Boolean(result.truncated),
       ...(reference ? { reference } : {}),
+      ...(viewerToken ? { viewerToken } : {}),
       ...(activeSpaceId ? { spaceId: activeSpaceId } : {}),
       ...(activeTabId ? { tabId: activeTabId } : {}),
       ...(targetPaneId ? { targetPaneId } : {}),
