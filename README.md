@@ -229,8 +229,9 @@ streams debug prompts replay CAPTURE_ID --model PROVIDER/MODEL --json
 The Antigravity CLI plugin lives under [`integrations/agy-plugin`](integrations/agy-plugin) and uses the public `streams` CLI, `hc` (when running inside Herdr), and `agy`'s local Language Server API:
 
 - `SessionStart` syncs Herdr terminal labels (`streams.session` / `streams.stream`), marks `parked` sessions `active`, and mirrors Streams Session titles one-way to `agy` when `agy.naming.session` is enabled.
+- `PreInvocation` intercepts `/streams:status`, `/streams:name`, and `/streams:report` locally before calling the main LLM (running `streams` directly, mirroring renamed titles to `agy`, or dispatching `/streams:report [instructions]` to the detached background worker).
 - `Stop` spawns a detached background worker that enrolls and updates Session/Stream progress using `agy.command` (default `"agy"`, overridable for custom wrappers) and `agy.reporting.model` via `--input-format stream-json --output-format stream-json --json-schema`, then deletes the ephemeral inference conversation.
-- Plugin skills expose `/streams:status`, `/streams:report`, and `/streams:name` inside `agy`, while the shared `/streams` skill lives in [`skills/streams`](skills/streams).
+- Plugin skills expose `/streams:status`, `/streams:report`, and `/streams:name` autocomplete inside `agy`, while the shared `/streams` skill lives in [`skills/streams`](skills/streams).
 - A bundled plugin rule (`rules/AGENTS.md`) teaches `agy` to manage Streams artifacts via `streams artifact` without displacing Antigravity's native artifacts.
 
 ### `herdr-app` mod

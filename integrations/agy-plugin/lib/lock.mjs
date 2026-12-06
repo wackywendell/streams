@@ -55,6 +55,17 @@ export class ConversationStateStore {
     return join(this.logsDir, `${sanitizeId(conversationId)}.jsonl`);
   }
 
+  isLocked(conversationId) {
+    const lockDir = this.lockPath(conversationId);
+    if (!existsSync(lockDir)) return false;
+    try {
+      const holderPid = Number.parseInt(readFileSync(join(lockDir, "pid"), "utf8").trim(), 10);
+      return Number.isInteger(holderPid) && isPidAlive(holderPid);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Acquire an exclusive non-blocking lock for `conversationId`.
    * If already locked by a live worker, records `payload` as pending so the active
@@ -81,9 +92,29 @@ export class ConversationStateStore {
           // Lock directory may be mid-creation or stale without pid file.
         }
         if (Number.isInteger(holderPid) && isPidAlive(holderPid)) {
+          let merged = payload;
+          const pendingFile = this.pendingPath(conversationId);
+          if (existsSync(pendingFile)) {
+            try {
+              const prev = JSON.parse(readFileSync(pendingFile, "utf8"))?.payload;
+              if (prev && typeof prev === "object") {
+                merged = {
+                  ...payload,
+                  ...(prev.force || payload?.force ? { force: true } : {}),
+                  ...(payload?.instructions
+                    ? { instructions: payload.instructions }
+                    : prev.instructions
+                      ? { instructions: prev.instructions }
+                      : {}),
+                };
+              }
+            } catch {
+              // Overwrite malformed pending payload.
+            }
+          }
           writeFileSync(
-            this.pendingPath(conversationId),
-            JSON.stringify({ payload, updatedAt: Date.now() }),
+            pendingFile,
+            JSON.stringify({ payload: merged, updatedAt: Date.now() }),
             "utf8"
           );
           return null;

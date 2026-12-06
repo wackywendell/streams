@@ -145,7 +145,12 @@ fn setup_auto_detects_components_and_is_idempotent() {
         fs::read(agy_dir.join("lib/reporting-prompts.mjs")).unwrap(),
         fs::read(repo_prompts).unwrap()
     );
-    for script in ["session-start.mjs", "stop.mjs", "worker.mjs"] {
+    for script in [
+        "pre-invocation.mjs",
+        "session-start.mjs",
+        "stop.mjs",
+        "worker.mjs",
+    ] {
         let meta = fs::metadata(agy_dir.join("scripts").join(script)).unwrap();
         assert_ne!(meta.mode() & 0o100, 0, "expected {script} to be executable");
     }
@@ -342,4 +347,58 @@ fn setup_runs_herdr_app_and_agy_validators_when_available() {
             .unwrap()
             .contains("bad hook manifest")
     );
+}
+
+#[test]
+fn setup_herdr_app_preserves_generated_files_while_still_pruning_stale_mod_files() {
+    let f = SetupFixture::new();
+    let (code, _, _) = f.run_json(&["setup", "--only", "herdr-app"], &[]);
+    assert_eq!(code, 0);
+
+    let herdr_dir = f.home.join(".config/herdr-app/mods/streams");
+    // Simulate herdr-app-generated files, hidden files/dirs, nested .d.ts, and node_modules.
+    fs::write(herdr_dir.join("gpui-kit.d.ts"), "declare module 'gpui';\n").unwrap();
+    fs::write(herdr_dir.join("jsconfig.json"), r#"{"compilerOptions":{}}"#).unwrap();
+    fs::write(herdr_dir.join(".DS_Store"), "finder").unwrap();
+    fs::create_dir_all(herdr_dir.join(".cache")).unwrap();
+    fs::write(herdr_dir.join(".cache/index.json"), "{}").unwrap();
+    fs::create_dir_all(herdr_dir.join("node_modules/pkg")).unwrap();
+    fs::write(herdr_dir.join("node_modules/pkg/index.js"), "export {};\n").unwrap();
+    fs::create_dir_all(herdr_dir.join("types")).unwrap();
+    fs::write(herdr_dir.join("types/extra.d.ts"), "export {};\n").unwrap();
+
+    // Both --check and real runs treat the mod as unchanged.
+    for args in [
+        &["setup", "--only", "herdr-app", "--check"][..],
+        &["setup", "--only", "herdr-app"][..],
+    ] {
+        let (code, report, stderr) = f.run_json(args, &[]);
+        assert_eq!(code, 0, "stderr={stderr}");
+        let item = component(&report, "herdr-app");
+        assert_eq!(item["status"], "unchanged", "report={item}");
+        assert_eq!(item["written"], 0);
+        assert_eq!(item["removed"], 0);
+    }
+
+    // Stale mod files are still pruned without touching the ignored entries.
+    fs::write(herdr_dir.join("obsolete.js"), "// stale\n").unwrap();
+    let (code, pruned, stderr) = f.run_json(&["setup", "--only", "herdr-app"], &[]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(component(&pruned, "herdr-app")["status"], "updated");
+    assert_eq!(component(&pruned, "herdr-app")["removed"], 1);
+    assert!(!herdr_dir.join("obsolete.js").exists());
+
+    for preserved in [
+        "gpui-kit.d.ts",
+        "jsconfig.json",
+        ".DS_Store",
+        ".cache/index.json",
+        "node_modules/pkg/index.js",
+        "types/extra.d.ts",
+    ] {
+        assert!(
+            herdr_dir.join(preserved).is_file(),
+            "expected {preserved} to remain untouched"
+        );
+    }
 }

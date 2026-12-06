@@ -278,6 +278,9 @@ export function buildInferenceTask(request) {
     "--- TASK INPUT (JSON) ---",
     JSON.stringify(envelope, null, 2),
   ];
+  if (typeof request.instructions === "string" && request.instructions.trim()) {
+    promptSections.push("--- USER INSTRUCTIONS ---", request.instructions.trim());
+  }
   if (request.type !== "stream") {
     promptSections.push("--- CONVERSATION EVIDENCE ---", renderTranscriptEvidence(request.messages));
   }

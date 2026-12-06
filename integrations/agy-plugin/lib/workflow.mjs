@@ -92,7 +92,9 @@ export async function runAgyReport({
   stateStore,
   signal,
   force = false,
+  instructions = "",
 }) {
+  const trimmedInstructions = typeof instructions === "string" ? instructions.trim() : "";
   const config = await cli.getConfig(signal);
   const agyConfig = config.agy ?? {};
   const reporting = agyConfig.reporting ?? {};
@@ -164,6 +166,7 @@ export async function runAgyReport({
         catalog: enrollCatalog,
         messages: transcript.messages,
         ...(candidates.length > 0 ? { candidate_streams: candidates } : {}),
+        ...(trimmedInstructions ? { instructions: trimmedInstructions } : {}),
       },
       signal
     );
@@ -259,6 +262,7 @@ export async function runAgyReport({
       type: "session",
       catalog,
       messages: transcript.messages,
+      ...(trimmedInstructions ? { instructions: trimmedInstructions } : {}),
     },
     signal
   );
@@ -285,6 +289,7 @@ export async function runAgyReport({
         type: "stream",
         catalog,
         messages: [],
+        ...(trimmedInstructions ? { instructions: trimmedInstructions } : {}),
       },
       signal
     );

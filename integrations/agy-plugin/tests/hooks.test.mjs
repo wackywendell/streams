@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SESSION_START = join(PLUGIN_ROOT, "scripts", "session-start.mjs");
+const PRE_INVOCATION = join(PLUGIN_ROOT, "scripts", "pre-invocation.mjs");
 const STOP_HOOK = join(PLUGIN_ROOT, "scripts", "stop.mjs");
 
 function runHook(script, { input, env }) {
@@ -274,25 +275,27 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
       "utf8"
     );
 
-    // ERROR termination reason must not spawn a worker.
-    const skipped = await runHook(STOP_HOOK, {
-      input: JSON.stringify({
-        conversationId: "conv-stop-1",
-        cwd: tmp,
-        transcriptPath: txPath,
-        terminationReason: "ERROR",
-      }),
-      env: {
-        ...process.env,
-        PLUGIN_DATA: stateDir,
-        STREAMS_BIN_PATH: fakeStreams,
-        HC_BIN_PATH: fakeHc,
-        ANTIGRAVITY_LS_ADDRESS: ls.address,
-        ANTIGRAVITY_CSRF_TOKEN: "csrf-stop",
-      },
-    });
-    assert.equal(skipped.status, 0);
-    assert.equal(skipped.stdout.trim(), "{}");
+    // ERROR and TERMINAL_CUSTOM_HOOK termination reasons must not spawn a worker.
+    for (const terminationReason of ["ERROR", "TERMINAL_CUSTOM_HOOK"]) {
+      const skipped = await runHook(STOP_HOOK, {
+        input: JSON.stringify({
+          conversationId: "conv-stop-1",
+          cwd: tmp,
+          transcriptPath: txPath,
+          terminationReason,
+        }),
+        env: {
+          ...process.env,
+          PLUGIN_DATA: stateDir,
+          STREAMS_BIN_PATH: fakeStreams,
+          HC_BIN_PATH: fakeHc,
+          ANTIGRAVITY_LS_ADDRESS: ls.address,
+          ANTIGRAVITY_CSRF_TOKEN: "csrf-stop",
+        },
+      });
+      assert.equal(skipped.status, 0);
+      assert.equal(skipped.stdout.trim(), "{}");
+    }
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(existsSync(agyCallsLog), false);
 
@@ -330,6 +333,231 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
       .map((r) => r.body.conversationId)
       .sort();
     assert.deepEqual(deletedIds, ["ephemeral-enroll", "ephemeral-session", "ephemeral-stream"]);
+  } finally {
+    await ls.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("pre-invocation.mjs intercepts /streams:{status,name,report} locally without invoking the main LLM", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "streams-agy-preinv-"));
+  const ls = await startFakeLsServer();
+  try {
+    const stateDir = join(tmp, "plugin-data");
+    const agyCallsLog = join(tmp, "agy-calls.jsonl");
+    const stateFile = join(tmp, "streams-state.json");
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        stream: {
+          host_id: "h1",
+          id: "st-1",
+          title: { text: "Streams mise releases", manual: false },
+          goal: { text: "Publish prebuilt binaries.", short: "Prebuilt binaries", manual: false },
+          status: "active",
+        },
+        session: {
+          host_id: "h1",
+          harness: "agy",
+          id: "conv-pre-1",
+          stream_id: "st-1",
+          title: { text: "initial lane", manual: false },
+          status: "active",
+          recap: { text: "Built v0.2.0.", short: "v0.2.0" },
+          next: { text: "Cut v0.2.1.", short: "v0.2.1" },
+          directory: { path: tmp, repository: null },
+          references: {},
+          artifacts: {},
+        },
+      }),
+      "utf8"
+    );
+
+    const fakeAgy = join(tmp, "fake-agy");
+    makeExecutable(
+      fakeAgy,
+      `
+      const fs = require("node:fs");
+      const rawStdin = fs.readFileSync(0, "utf8").trim();
+      const inputEvent = JSON.parse(rawStdin);
+      const prompt = inputEvent.message.content;
+      const task = prompt.includes('"task": "session"') ? "session" : "stream";
+      fs.appendFileSync(${JSON.stringify(agyCallsLog)}, JSON.stringify({ task, prompt }) + "\\n");
+      const structured_output = task === "session"
+        ? { changes: { status: "waiting", recap: { text: "Updated via report.", short: "Updated" } }, reference_proposals: [] }
+        : { changes: {} };
+      console.log(JSON.stringify({ event: "result", result: { conversation_id: "ephemeral-" + task, status: "SUCCESS", structured_output } }));
+      `
+    );
+
+    const fakeStreams = join(tmp, "fake-streams");
+    makeExecutable(
+      fakeStreams,
+      `
+      const fs = require("node:fs");
+      const args = process.argv.slice(2);
+      const stateFile = ${JSON.stringify(stateFile)};
+      const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      const save = () => fs.writeFileSync(stateFile, JSON.stringify(state), "utf8");
+      if (args[0] === "config" && args[1] === "get") {
+        console.log(JSON.stringify({
+          naming: { stream: "automatic", session: "automatic" },
+          agy: {
+            command: ${JSON.stringify(fakeAgy)},
+            naming: { session: true },
+            reporting: { mode: "manual", enrollment: "manual", frequency: 5, context: "trimmed", session_logging: false }
+          }
+        }));
+      } else if (args[0] === "session" && args[1] === "show") {
+        if (!state.session) {
+          console.log(JSON.stringify({ error: { kind: "not-found", message: "missing" } }));
+          process.exit(1);
+        }
+        console.log(JSON.stringify(state.session));
+      } else if (args[0] === "stream" && args[1] === "show") {
+        console.log(JSON.stringify(state.stream));
+      } else if (args[0] === "stream" && args[1] === "list") {
+        console.log(JSON.stringify({ items: [state.stream], unreadable: [], more: false }));
+      } else if (args[0] === "session" && args[1] === "edit") {
+        const body = JSON.parse(fs.readFileSync(0, "utf8"));
+        Object.assign(state.session, body.changes);
+        save();
+        console.log(JSON.stringify({ key: "h1/agy/conv-pre-1", not_written: {} }));
+      } else if (args[0] === "stream" && args[1] === "edit") {
+        const body = JSON.parse(fs.readFileSync(0, "utf8"));
+        Object.assign(state.stream, body.changes);
+        save();
+        console.log(JSON.stringify({ key: "h1/st-1", not_written: {} }));
+      }
+      `
+    );
+
+    const txPath = join(tmp, "transcript.jsonl");
+    writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "Ship release" }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", content: "Shipped." }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: stateDir,
+      STREAMS_BIN_PATH: fakeStreams,
+      ANTIGRAVITY_LS_ADDRESS: ls.address,
+      ANTIGRAVITY_CSRF_TOKEN: "csrf-pre",
+    };
+
+    // Normal prompts, mid-turn invocations (invocationNum > 0), and worker runs pass through.
+    for (const [label, payload, extraEnv] of [
+      ["normal prompt", { conversationId: "conv-pre-1", cwd: tmp, invocationNum: 0, lastUserInput: "hello" }, {}],
+      ["mid-turn", { conversationId: "conv-pre-1", cwd: tmp, invocationNum: 1, lastUserInput: "/streams:status" }, {}],
+      ["worker guard", { conversationId: "conv-pre-1", cwd: tmp, invocationNum: 0, lastUserInput: "/streams:status" }, { STREAMS_AGY_WORKER: "1" }],
+    ]) {
+      const res = await runHook(PRE_INVOCATION, {
+        input: JSON.stringify(payload),
+        env: { ...env, ...extraEnv },
+      });
+      assert.equal(res.status, 0, label);
+      assert.equal(res.stdout.trim(), "{}", label);
+    }
+
+    // /streams:status renders status via plain systemMessage (no metadata) and terminates.
+    const statusRes = await runHook(PRE_INVOCATION, {
+      input: JSON.stringify({
+        conversationId: "conv-pre-1",
+        cwd: tmp,
+        invocationNum: 0,
+        lastUserInput: "/streams:status",
+      }),
+      env,
+    });
+    assert.equal(statusRes.status, 0);
+    const statusOut = JSON.parse(statusRes.stdout);
+    assert.equal(statusOut.terminationBehavior, "terminate");
+    assert.equal(statusOut.injectSteps.length, 1);
+    assert.equal(statusOut.injectSteps[0].systemMessage.metadata, undefined);
+    assert.match(statusOut.injectSteps[0].systemMessage.systemMessage, /Streams mise releases/);
+    assert.match(statusOut.injectSteps[0].systemMessage.systemMessage, /initial lane/);
+
+    // /streams:name updates Session title as manual AND mirrors to agy via LS.
+    const nameRes = await runHook(PRE_INVOCATION, {
+      input: JSON.stringify({
+        conversationId: "conv-pre-1",
+        cwd: tmp,
+        invocationNum: 0,
+        lastUserInput: "/streams:name releases",
+      }),
+      env,
+    });
+    assert.equal(nameRes.status, 0);
+    const nameOut = JSON.parse(nameRes.stdout);
+    assert.equal(nameOut.terminationBehavior, "terminate");
+    assert.match(nameOut.injectSteps[0].systemMessage.systemMessage, /Session title set to "releases" \(manual\)/);
+    assert.equal(ls.getTitle(), "releases");
+    assert.deepEqual(JSON.parse(readFileSync(stateFile, "utf8")).session.title, {
+      text: "releases",
+      manual: true,
+    });
+
+    // /streams:name stream <title> updates Stream title as manual.
+    const streamNameRes = await runHook(PRE_INVOCATION, {
+      input: JSON.stringify({
+        conversationId: "conv-pre-1",
+        cwd: tmp,
+        invocationNum: 0,
+        lastUserInput: "/streams:name stream Release automation",
+      }),
+      env,
+    });
+    assert.equal(streamNameRes.status, 0);
+    const streamNameOut = JSON.parse(streamNameRes.stdout);
+    assert.equal(streamNameOut.terminationBehavior, "terminate");
+    assert.deepEqual(JSON.parse(readFileSync(stateFile, "utf8")).stream.title, {
+      text: "Release automation",
+      manual: true,
+    });
+
+    // /streams:name automatic switches Session title mode back to automatic.
+    const modeRes = await runHook(PRE_INVOCATION, {
+      input: JSON.stringify({
+        conversationId: "conv-pre-1",
+        cwd: tmp,
+        invocationNum: 0,
+        lastUserInput: "/streams:name automatic",
+      }),
+      env,
+    });
+    assert.equal(modeRes.status, 0);
+    assert.deepEqual(JSON.parse(readFileSync(stateFile, "utf8")).session.title, {
+      text: "releases",
+      manual: false,
+    });
+
+    // /streams:report <instructions> forces detached background worker even in manual mode and passes instructions.
+    const reportRes = await runHook(PRE_INVOCATION, {
+      input: JSON.stringify({
+        conversationId: "conv-pre-1",
+        cwd: tmp,
+        transcriptPath: txPath,
+        invocationNum: 0,
+        lastUserInput: "/streams:report highlight v0.2.1 pruning fix",
+      }),
+      env,
+    });
+    assert.equal(reportRes.status, 0);
+    const reportOut = JSON.parse(reportRes.stdout);
+    assert.equal(reportOut.terminationBehavior, "terminate");
+    assert.match(
+      reportOut.injectSteps[0].systemMessage.systemMessage,
+      /Streams report started in background \(instructions: highlight v0\.2\.1 pruning fix\)/
+    );
+
+    await waitFor(() => existsSync(agyCallsLog) && readFileSync(agyCallsLog, "utf8").includes("highlight v0.2.1 pruning fix"));
+    const agyCalls = readFileSync(agyCallsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(agyCalls.some((c) => c.task === "session" && c.prompt.includes("USER INSTRUCTIONS") && c.prompt.includes("highlight v0.2.1 pruning fix")));
   } finally {
     await ls.close();
     rmSync(tmp, { recursive: true, force: true });

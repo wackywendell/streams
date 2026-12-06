@@ -60,6 +60,8 @@ async function main() {
           readTranscript,
           createGenerator: (opts) => createAgyCliGenerator({ ...opts, runner }),
           stateStore: store,
+          force: Boolean(current.force),
+          instructions: typeof current.instructions === "string" ? current.instructions : "",
         });
       } catch (error) {
         try {

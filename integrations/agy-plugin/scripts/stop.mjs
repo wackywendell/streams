@@ -3,7 +3,12 @@ import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SKIP_REASONS = new Set(["ERROR", "USER_CANCELED", "USER_CANCELLED"]);
+const SKIP_REASONS = new Set([
+  "ERROR",
+  "USER_CANCELED",
+  "USER_CANCELLED",
+  "TERMINAL_CUSTOM_HOOK",
+]);
 
 async function readStdin() {
   const chunks = [];

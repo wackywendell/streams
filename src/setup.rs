@@ -594,7 +594,15 @@ fn sync_directory_bundle(
     }
 
     let removed = if existed {
-        prune_stale_entries(dest_dir, "", &expected_files, &expected_dirs, check)?
+        prune_stale_entries(
+            component,
+            dest_dir,
+            "",
+            &expected_files,
+            &expected_dirs,
+            check,
+        )?
+        .0
     } else {
         0
     };
@@ -626,19 +634,34 @@ fn sync_directory_bundle(
     })
 }
 
+fn is_ignored_during_prune(component: Component, name: &str) -> bool {
+    match component {
+        // herdr-app generates type definitions and tooling files inside loaded mod directories.
+        Component::HerdrApp => {
+            name.starts_with('.')
+                || name == "node_modules"
+                || name == "jsconfig.json"
+                || name.ends_with(".d.ts")
+        }
+        Component::Skill | Component::HerdrLayout | Component::AgyPlugin => false,
+    }
+}
+
 fn prune_stale_entries(
+    component: Component,
     root: &Path,
     rel_dir: &str,
     expected_files: &BTreeSet<String>,
     expected_dirs: &BTreeSet<String>,
     check: bool,
-) -> Result<usize, SetupError> {
+) -> Result<(usize, bool), SetupError> {
     let dir_path = if rel_dir.is_empty() {
         root.to_path_buf()
     } else {
         root.join(rel_dir)
     };
     let mut removed = 0usize;
+    let mut has_kept_entries = false;
     let entries = fs::read_dir(&dir_path).map_err(|e| {
         SetupError::new(format!("cannot read directory {}: {e}", dir_path.display()))
     })?;
@@ -648,6 +671,10 @@ fn prune_stale_entries(
             SetupError::new(format!("cannot read entry in {}: {e}", dir_path.display()))
         })?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ignored_during_prune(component, &name) {
+            has_kept_entries = true;
+            continue;
+        }
         let rel = if rel_dir.is_empty() {
             name
         } else {
@@ -659,8 +686,12 @@ fn prune_stale_entries(
             .map_err(|e| SetupError::new(format!("cannot inspect {}: {e}", path.display())))?;
 
         if file_type.is_dir() {
-            removed += prune_stale_entries(root, &rel, expected_files, expected_dirs, check)?;
-            if !expected_dirs.contains(&rel) && !check {
+            let (child_removed, child_kept) =
+                prune_stale_entries(component, root, &rel, expected_files, expected_dirs, check)?;
+            removed += child_removed;
+            if expected_dirs.contains(&rel) || child_kept {
+                has_kept_entries = true;
+            } else if !check {
                 fs::remove_dir(&path).map_err(|e| {
                     SetupError::new(format!(
                         "cannot remove stale directory {}: {e}",
@@ -675,9 +706,11 @@ fn prune_stale_entries(
                     SetupError::new(format!("cannot remove stale file {}: {e}", path.display()))
                 })?;
             }
+        } else {
+            has_kept_entries = true;
         }
     }
-    Ok(removed)
+    Ok((removed, has_kept_entries))
 }
 
 fn sync_single_file(
