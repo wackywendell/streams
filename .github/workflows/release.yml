@@ -104,6 +104,7 @@ jobs:
           gh release create "$tag" \
             release-assets/*.tar.gz \
             release-assets/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "$tag" \
             --generate-notes \
             $prerelease_flag
