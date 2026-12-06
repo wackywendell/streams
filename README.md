@@ -4,6 +4,35 @@ Streams keeps a personal catalog of ongoing work. Each Stream has a stable ident
 
 This checkout includes the Rust CLI (`streams`), the Pi work-card extension, the Antigravity CLI (`agy`) plugin, the `herdr-app` mod, and the shared agent skill.
 
+## Install
+
+Install prebuilt macOS (`arm64`) or Linux (`x86_64`) binaries with [mise](https://mise.jdx.dev/) (no git clone, Rust toolchain, or `just` required):
+
+```toml
+# ~/.config/mise/config.toml
+[tools]
+"github:wackywendell/streams" = "latest"
+```
+
+```sh
+mise install
+streams --version
+streams setup
+```
+
+`streams setup` idempotently installs and updates the static assets embedded in the `streams` binary — the shared agent skill (`${AGENTS_SKILLS_DIR:-~/.agents/skills}/streams`), the `herdr-app` mod (`${HERDR_APP_HOME:-~/.config/herdr-app}/mods/streams`), and the Antigravity CLI plugin (`${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/streams`). By default it installs `skill`, auto-detects `herdr-app` and `agy-plugin`, leaves existing symlinks untouched, and runs `herdr-app check` / `agy plugin validate` when those binaries are on `PATH`.
+
+```sh
+streams setup --check                     # Preview changes without writing
+streams setup --all                       # Install skill, herdr-app, and agy-plugin regardless of detection
+streams setup --only skill                # Install only specific component(s)
+streams setup --herdr-layout              # Also install the standalone herdr-app streams.json layout
+streams setup --no-agy-plugin --herdr-app # Explicitly enable or disable any component
+streams setup --json                      # Machine-readable report
+```
+
+Re-run `streams setup` after upgrading `streams` (e.g. `mise upgrade github:wackywendell/streams`) to refresh the installed assets.
+
 ## Run from this checkout
 
 Build the Rust CLI without replacing your installed binary:
@@ -212,15 +241,15 @@ The `herdr-app` mod lives under [`integrations/herdr-app`](integrations/herdr-ap
 - Opening a Stream reuses running Pi or Antigravity CLI Sessions or spawns `hc run ... streams session resume KEY` for stopped ones.
 - Saved documents and artifacts open via `session document read|view` and `artifact read|view`.
 
-### Installing locally
+### Installing from a local checkout
 
-Install the release `streams` CLI into `~/.local/bin/streams`, the shared skill into `~/.agents/skills/streams` (leaving an existing symlink untouched), the `herdr-app` mod into `${HERDR_APP_HOME:-~/.config/herdr-app}/mods/streams/`, and (when `agy` or its plugins directory is present) the `agy` plugin into `${AGY_PLUGINS_DIR:-~/.gemini/config/plugins}/streams/`:
+Install the release `streams` CLI into `~/.local/bin/streams` and run `streams setup`:
 
 ```sh
 just install
 ```
 
-Or install individual components: `just install-cli`, `just install-skill`, `just install-herdr-app-mod`, `just install-herdr-app` (mod + reference layout), or `just install-agy-plugin`.
+For fast local iteration on JS/skill assets without rebuilding Rust, install individual components directly from the checkout: `just install-cli`, `just install-skill`, `just install-herdr-app-mod`, `just install-herdr-app` (mod + standalone layout), or `just install-agy-plugin`.
 
 ### Classic Herdr work cards
 

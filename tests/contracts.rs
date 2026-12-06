@@ -24,6 +24,7 @@ mod runtime_conversations;
 mod runtime_inference;
 mod runtime_native;
 mod runtime_state;
+mod setup;
 mod tui_pty;
 
 #[test]

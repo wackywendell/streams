@@ -11,6 +11,7 @@ mod pager;
 mod select;
 mod sessions;
 mod settings;
+mod setup;
 mod stream_cmd;
 
 use std::{
@@ -470,6 +471,7 @@ impl App {
             Command::Artifact { command } => self.artifact(command, json_mode),
             Command::Config { command } => self.config_cmd(command),
             Command::Catalog { command } => self.catalog_cmd(command),
+            Command::Setup(args) => self.setup_cmd(args),
             Command::Card { command } => self.card(command),
             Command::Debug { command } => match command {
                 DebugCommand::Prompts { arguments } => debug::forward(arguments, json_mode),

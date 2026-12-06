@@ -20,6 +20,7 @@ pub mod model;
 pub mod operations;
 pub mod process;
 pub mod runtime;
+pub mod setup;
 pub mod storage;
 pub mod sync;
 pub mod tui;

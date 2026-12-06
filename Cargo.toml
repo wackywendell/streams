@@ -1,6 +1,6 @@
 [package]
 name = "streams"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Streams durable work catalog and file synchronization"
@@ -43,3 +43,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 vt100 = "0.15"
+
+[profile.release]
+lto = "thin"
+strip = true

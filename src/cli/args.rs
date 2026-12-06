@@ -6,11 +6,13 @@ use clap::{Args, Parser, Subcommand};
 use streams::{
     config::{CardMode, Strategy},
     model::{NamingMode, ReferenceRole, Status},
+    setup::Component,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "streams",
+    version,
     about = "Manage Streams, Sessions, Artifacts, Config and the Catalog",
     subcommand_required = true,
     arg_required_else_help = true
@@ -64,6 +66,9 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: CatalogCommand,
     },
+
+    /// Install or update bundled skill, herdr-app mod, and agy plugin assets
+    Setup(SetupArgs),
 
     /// Classic Herdr work-card commands
     #[command(hide = true)]
@@ -629,6 +634,53 @@ pub(super) enum CatalogCommand {
     },
 }
 
+#[derive(Debug, Args, Clone, Default)]
+pub(super) struct SetupArgs {
+    /// Enable skill, herdr-app, and agy-plugin regardless of auto-detection (herdr-layout stays opt-in)
+    #[arg(long, conflicts_with = "only")]
+    pub all: bool,
+
+    /// Install only the specified component(s) (repeatable: skill, herdr-app, herdr-layout, agy-plugin)
+    #[arg(long, value_parser = parse_setup_component, conflicts_with = "all")]
+    pub only: Vec<Component>,
+
+    /// Install or update the shared Streams agent skill
+    #[arg(long, conflicts_with = "no_skill")]
+    pub skill: bool,
+
+    /// Skip the shared Streams agent skill
+    #[arg(long, conflicts_with = "skill")]
+    pub no_skill: bool,
+
+    /// Install or update the herdr-app Streams mod
+    #[arg(long, conflicts_with = "no_herdr_app")]
+    pub herdr_app: bool,
+
+    /// Skip the herdr-app Streams mod
+    #[arg(long, conflicts_with = "herdr_app")]
+    pub no_herdr_app: bool,
+
+    /// Install or update the standalone herdr-app streams.json layout (opt-in)
+    #[arg(long, conflicts_with = "no_herdr_layout")]
+    pub herdr_layout: bool,
+
+    /// Skip the standalone herdr-app streams.json layout
+    #[arg(long, conflicts_with = "herdr_layout")]
+    pub no_herdr_layout: bool,
+
+    /// Install or update the Antigravity CLI (agy) Streams plugin
+    #[arg(long, conflicts_with = "no_agy_plugin")]
+    pub agy_plugin: bool,
+
+    /// Skip the Antigravity CLI (agy) Streams plugin
+    #[arg(long, conflicts_with = "agy_plugin")]
+    pub no_agy_plugin: bool,
+
+    /// Report planned changes without modifying disk or running validators
+    #[arg(long)]
+    pub check: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum CardCommand {
     /// Run the classic Herdr work-card TUI pane
@@ -706,4 +758,8 @@ fn parse_strategy(raw: &str) -> std::result::Result<Strategy, String> {
 fn parse_card_mode(raw: &str) -> std::result::Result<CardMode, String> {
     raw.parse()
         .map_err(|_| "invalid card mode; expected automatic or manual".into())
+}
+
+fn parse_setup_component(raw: &str) -> std::result::Result<Component, String> {
+    raw.parse()
 }

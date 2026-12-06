@@ -91,8 +91,9 @@ install-skill:
       exit 0
     fi
     rm -rf "$dir"
-    mkdir -p "$dir/references"
+    mkdir -p "$dir/agents" "$dir/references"
     cp skills/streams/SKILL.md "$dir/"
+    cp skills/streams/agents/openai.yaml "$dir/agents/"
     cp skills/streams/references/*.md "$dir/references/"
 
 # Install the herdr-app Streams mod into HERDR_APP_HOME without modifying layouts
@@ -134,10 +135,9 @@ install-agy-plugin:
       agy plugin validate "$dir"
     fi
 
-# Install the streams CLI, shared skill, herdr-app mod, and (when present) agy plugin
-install: install-cli install-skill install-herdr-app-mod
+# Install the streams CLI and run `streams setup` for bundled integrations
+install: install-cli
     #!/usr/bin/env sh
     set -eu
-    if command -v agy >/dev/null 2>&1 || [ -d "${AGY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}" ]; then
-      just install-agy-plugin
-    fi
+    root="${STREAMS_INSTALL_ROOT:-$HOME/.local}"
+    "$root/bin/streams" setup

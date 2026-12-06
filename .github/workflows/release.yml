@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag label for dry-run archive builds (does not publish a release)"
+        required: false
+        default: "v0.0.0-dry-run"
+
+permissions:
+  contents: read
+
+env:
+  MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+  RUSTUP_TOOLCHAIN: "1.95.0"
+
+jobs:
+  verify-tag:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          expected="${tag#v}"
+          cargo_version="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+          if [ "$cargo_version" != "$expected" ]; then
+            echo "Tag $tag does not match Cargo.toml version $cargo_version" >&2
+            exit 1
+          fi
+
+  build:
+    needs: [verify-tag]
+    if: always() && (needs.verify-tag.result == 'success' || needs.verify-tag.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - name: Add Rust target
+        run: rustup target add "${{ matrix.target }}"
+      - name: Build release binary
+        run: |
+          RUSTC="$(rustup which rustc)" RUSTDOC="$(rustup which rustdoc)" \
+            cargo build --release --locked --bin streams --target "${{ matrix.target }}"
+      - name: Smoke-test built binary
+        run: |
+          bin="target/${{ matrix.target }}/release/streams"
+          "$bin" --version
+          "$bin" setup --check
+      - name: Package release archive
+        env:
+          ARCHIVE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="streams-${ARCHIVE_TAG}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/streams" "dist/${name}/streams"
+          chmod +x "dist/${name}/streams"
+          cp LICENSE README.md "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [verify-tag, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-*
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd release-assets && sha256sum *.tar.gz > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          prerelease_flag=""
+          case "$tag" in
+            *-*) prerelease_flag="--prerelease" ;;
+          esac
+          gh release create "$tag" \
+            release-assets/*.tar.gz \
+            release-assets/SHA256SUMS.txt \
+            --title "$tag" \
+            --generate-notes \
+            $prerelease_flag

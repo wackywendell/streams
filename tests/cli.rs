@@ -577,7 +577,7 @@ fn top_level_help_hides_card_and_debug_while_subcommands_remain_callable() {
     assert_eq!(code, 0);
     let help = String::from_utf8(stdout).unwrap();
     for visible in [
-        "list", "resume", "stream", "session", "artifact", "config", "catalog",
+        "list", "resume", "stream", "session", "artifact", "config", "catalog", "setup",
     ] {
         assert!(help.contains(visible), "expected {visible} in:\n{help}");
     }
