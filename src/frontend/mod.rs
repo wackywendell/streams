@@ -4,7 +4,6 @@
 //! These adapters never enroll conversations, choose checkouts, restore layouts,
 //! install plugins or retry uncertain effects.
 
-pub mod hc;
 pub mod herdr;
 mod socket_io;
 mod transport;

@@ -44,7 +44,7 @@ just build
 
 The examples below use `streams`; from this checkout, substitute `./target/debug/streams` (or `$CARGO_TARGET_DIR/debug/streams`). Use isolated XDG directories when testing; commands otherwise use your normal configuration and catalog.
 
-The Pi extension runs an absolute `STREAMS_BIN_PATH` if set, then the first `streams` on `PATH` (installed by `just install-cli`), then this checkout's debug Rust build. Loaded from a checkout, it refuses a binary built from other sources, so reinstall after pulling.
+The Pi extension runs an absolute `STREAMS_BIN_PATH` if set, then the first `streams` on `PATH` (installed via `mise` or `just install-cli`), then this checkout's debug Rust build.
 
 ## Initialise a catalog
 
@@ -81,7 +81,7 @@ streams config path
 
 Core settings live in `$XDG_CONFIG_HOME/streams/config.toml` and include `catalog.root`, `frontend.mode`, `naming.stream`, `naming.session`, `lifecycle.decay_days` (default `14`, `0` disables), and `sync.auto_interval_minutes` (default `10`, `0` disables background sync after writes), alongside `herdr.*`, `pi.*`, `agy.*`, `claude.*`, and `codex.*` namespaces (each harness supports `<harness>.command` to configure its launch wrapper). `naming.stream` and `naming.session` are two-value settings (`automatic` or `manual`) controlling whether automatic reports may propose titles for Streams and Sessions. Defaults are `$XDG_DATA_HOME/streams/catalog`, `auto`, `automatic` for both naming settings, 14-day inactivity decay, and 10-minute automatic write-triggered sync.
 
-Format-5 catalog records use host-partitioned JSON files:
+Format-6 catalog records use host-partitioned JSON files:
 
 - `hosts/<host>/host.json` (`{ "id", "label" }`)
 - `hosts/<host>/streams/<id>.json`

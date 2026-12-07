@@ -24,4 +24,3 @@ pub mod setup;
 pub mod storage;
 pub mod sync;
 pub mod tui;
-pub mod web_url;

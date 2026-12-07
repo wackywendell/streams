@@ -35,22 +35,6 @@ macro_rules! deserialize_string_enum {
 }
 pub(crate) use deserialize_string_enum;
 
-/// Encode the exact Python json.dumps string spelling used in persisted identity hashes.
-pub fn ascii_json(value: &str) -> String {
-    let encoded = serde_json::to_string(value).expect("string serialization");
-    let mut result = String::new();
-    for ch in encoded.chars() {
-        if ch >= '\u{7f}' {
-            for unit in ch.encode_utf16(&mut [0; 2]) {
-                result.push_str(&format!("\\u{unit:04x}"));
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
 /// Require a field to be present while accepting an explicit JSON null.
 pub(crate) fn required_nullable<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where

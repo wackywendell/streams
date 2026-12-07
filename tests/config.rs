@@ -577,13 +577,7 @@ fn source_uses_host_and_canonical_path_not_directory_object_identity() {
     symlink(&directory, f.home.join("alias")).unwrap();
     let host = HostIdentity::parse(HOST).unwrap();
     let canonical = fs::canonicalize(&directory).unwrap();
-    let path = canonical
-        .to_str()
-        .unwrap()
-        .replace('é', "\\u00e9")
-        .replace('\u{1f680}', "\\ud83d\\ude80")
-        .replace('\u{7f}', "\\u007f");
-    let preimage = format!("[\"{path}\", \"{HOST}\"]");
+    let preimage = serde_json::to_string(&[canonical.to_str().unwrap(), HOST]).unwrap();
     let expected = format!("{:x}", Sha256::digest(preimage.as_bytes()));
     assert_eq!(source_id(&directory, &host).unwrap(), expected);
     assert_eq!(

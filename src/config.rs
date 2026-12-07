@@ -548,197 +548,32 @@ impl Config {
     fn validate_overrides_toml(&self, mut table: toml::Table) -> Result<toml::Table> {
         let sections: Vec<String> = table.keys().cloned().collect();
         for section in sections {
+            if section.parse::<ConfigSection>().is_err() {
+                return Err(invalid(format!("invalid config section: {section}")));
+            }
             let value = table.get_mut(&section).expect("key exists");
             let subtable = value
                 .as_table_mut()
                 .ok_or_else(|| invalid(format!("config section {section} must be a table")))?;
-            match section.as_str() {
-                "catalog" => {
-                    for (name, v) in subtable.iter_mut() {
-                        let key = format!("catalog.{name}")
-                            .parse::<ConfigKey>()
-                            .map_err(|_| {
-                                invalid(format!("unknown streams config key: catalog.{name}"))
-                            })?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "frontend" => {
-                    for (name, v) in subtable.iter_mut() {
-                        let key =
-                            format!("frontend.{name}")
-                                .parse::<ConfigKey>()
-                                .map_err(|_| {
-                                    invalid(format!("unknown streams config key: frontend.{name}"))
-                                })?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "naming" => {
-                    for (name, v) in subtable.iter_mut() {
-                        let key = format!("naming.{name}").parse::<ConfigKey>().map_err(|_| {
-                            invalid(format!("unknown streams config key: naming.{name}"))
-                        })?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "lifecycle" => {
-                    for (name, v) in subtable.iter_mut() {
-                        let key =
-                            format!("lifecycle.{name}")
-                                .parse::<ConfigKey>()
-                                .map_err(|_| {
-                                    invalid(format!("unknown streams config key: lifecycle.{name}"))
-                                })?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "sync" => {
-                    for (name, v) in subtable.iter_mut() {
-                        let key = format!("sync.{name}").parse::<ConfigKey>().map_err(|_| {
-                            invalid(format!("unknown streams config key: sync.{name}"))
-                        })?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "herdr" => self.validate_herdr_table(subtable)?,
-                "pi" => self.validate_pi_table(subtable)?,
-                "agy" => self.validate_agy_table(subtable)?,
-                "claude" => {
-                    for (name, v) in subtable.iter_mut() {
-                        let key = format!("claude.{name}").parse::<ConfigKey>().map_err(|_| {
-                            invalid(format!("unknown streams config key: claude.{name}"))
-                        })?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "codex" => {
-                    for (name, v) in subtable.iter_mut() {
-                        let key = format!("codex.{name}").parse::<ConfigKey>().map_err(|_| {
-                            invalid(format!("unknown streams config key: codex.{name}"))
-                        })?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                _ => return Err(invalid(format!("invalid config section: {section}"))),
-            }
+            self.validate_section_table(&section, subtable)?;
         }
         Ok(table)
     }
 
-    fn validate_herdr_table(&self, table: &mut toml::Table) -> Result<()> {
+    fn validate_section_table(&self, prefix: &str, table: &mut toml::Table) -> Result<()> {
         let keys: Vec<String> = table.keys().cloned().collect();
-        for key_name in keys {
-            let entry = table.get_mut(&key_name).expect("key exists");
-            match key_name.as_str() {
-                "viewer" | "naming" | "cards" => {
-                    let sub = entry.as_table_mut().ok_or_else(|| {
-                        invalid(format!("config section herdr.{key_name} must be a table"))
-                    })?;
-                    for (leaf, v) in sub.iter_mut() {
-                        let wire = format!("herdr.{key_name}.{leaf}");
-                        let key = wire
-                            .parse::<ConfigKey>()
-                            .map_err(|_| invalid(format!("unknown streams config key: {wire}")))?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "timeout_ms" => {
-                    *entry = self.validate_toml_value(ConfigKey::HerdrTimeoutMs, entry.clone())?;
-                }
-                "pane_height_fraction" => {
-                    *entry = self
-                        .validate_toml_value(ConfigKey::HerdrPaneHeightFraction, entry.clone())?;
-                }
-                _ => {
-                    return Err(invalid(format!(
-                        "unknown streams config key: herdr.{key_name}"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_pi_table(&self, table: &mut toml::Table) -> Result<()> {
-        let keys: Vec<String> = table.keys().cloned().collect();
-        for key_name in keys {
-            let entry = table.get_mut(&key_name).expect("key exists");
-            match key_name.as_str() {
-                "command" => {
-                    *entry = self.validate_toml_value(ConfigKey::PiCommand, entry.clone())?;
-                }
-                "naming" => {
-                    let sub = entry
-                        .as_table_mut()
-                        .ok_or_else(|| invalid("config section pi.naming must be a table"))?;
-                    for (leaf, v) in sub.iter_mut() {
-                        let wire = format!("pi.naming.{leaf}");
-                        let key = wire
-                            .parse::<ConfigKey>()
-                            .map_err(|_| invalid(format!("unknown streams config key: {wire}")))?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "reporting" => {
-                    let sub = entry
-                        .as_table_mut()
-                        .ok_or_else(|| invalid("config section pi.reporting must be a table"))?;
-                    for (leaf, v) in sub.iter_mut() {
-                        let wire = format!("pi.reporting.{leaf}");
-                        let key = wire
-                            .parse::<ConfigKey>()
-                            .map_err(|_| invalid(format!("unknown streams config key: {wire}")))?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                _ => {
-                    return Err(invalid(format!(
-                        "unknown streams config key: pi.{key_name}"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_agy_table(&self, table: &mut toml::Table) -> Result<()> {
-        let keys: Vec<String> = table.keys().cloned().collect();
-        for key_name in keys {
-            let entry = table.get_mut(&key_name).expect("key exists");
-            match key_name.as_str() {
-                "command" => {
-                    *entry = self.validate_toml_value(ConfigKey::AgyCommand, entry.clone())?;
-                }
-                "naming" => {
-                    let sub = entry
-                        .as_table_mut()
-                        .ok_or_else(|| invalid("config section agy.naming must be a table"))?;
-                    for (leaf, v) in sub.iter_mut() {
-                        let wire = format!("agy.naming.{leaf}");
-                        let key = wire
-                            .parse::<ConfigKey>()
-                            .map_err(|_| invalid(format!("unknown streams config key: {wire}")))?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                "reporting" => {
-                    let sub = entry
-                        .as_table_mut()
-                        .ok_or_else(|| invalid("config section agy.reporting must be a table"))?;
-                    for (leaf, v) in sub.iter_mut() {
-                        let wire = format!("agy.reporting.{leaf}");
-                        let key = wire
-                            .parse::<ConfigKey>()
-                            .map_err(|_| invalid(format!("unknown streams config key: {wire}")))?;
-                        *v = self.validate_toml_value(key, v.clone())?;
-                    }
-                }
-                _ => {
-                    return Err(invalid(format!(
-                        "unknown streams config key: agy.{key_name}"
-                    )));
-                }
+        for name in keys {
+            let wire = format!("{prefix}.{name}");
+            let entry = table.get_mut(&name).expect("key exists");
+            if wire.parse::<ConfigSection>().is_ok() {
+                let sub = entry
+                    .as_table_mut()
+                    .ok_or_else(|| invalid(format!("config section {wire} must be a table")))?;
+                self.validate_section_table(&wire, sub)?;
+            } else if let Ok(key) = wire.parse::<ConfigKey>() {
+                *entry = self.validate_toml_value(key, entry.clone())?;
+            } else {
+                return Err(invalid(format!("unknown streams config key: {wire}")));
             }
         }
         Ok(())
@@ -746,15 +581,35 @@ impl Config {
 
     pub fn load(&self) -> Result<Settings> {
         let data = self.read_overrides_toml()?;
+        let get_str = |key: &str| lookup_toml(&data, key).and_then(toml::Value::as_str);
+        let get_bool = |key: &str, default: bool| {
+            lookup_toml(&data, key)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(default)
+        };
+        let get_u32 = |key: &str, default: u32| {
+            lookup_toml(&data, key)
+                .and_then(toml::Value::as_integer)
+                .map(|v| v as u32)
+                .unwrap_or(default)
+        };
+        fn get_parsed<T: std::str::FromStr>(
+            data: &toml::Table,
+            key: &str,
+            default: T,
+        ) -> Result<T> {
+            match lookup_toml(data, key).and_then(toml::Value::as_str) {
+                Some(raw) => raw.parse().map_err(|_| invalid(format!("invalid {key}"))),
+                None => Ok(default),
+            }
+        }
+
         let root_val = match lookup_toml(&data, "catalog.root") {
             Some(v) => v.clone(),
             None => toml::Value::String(path_text(&self.data_home.join("streams/catalog"))?.into()),
         };
         let root_val = self.validate_toml_value(ConfigKey::CatalogRoot, root_val)?;
-        let frontend = match lookup_toml(&data, "frontend.mode")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("auto")
-        {
+        let frontend = match get_str("frontend.mode").unwrap_or("auto") {
             "auto" => FrontendMode::Auto,
             "none" => FrontendMode::None,
             name => FrontendMode::Explicit(
@@ -763,185 +618,99 @@ impl Config {
             ),
         };
 
-        let stream_naming = lookup_toml(&data, "naming.stream")
-            .and_then(toml::Value::as_str)
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| invalid("invalid naming.stream"))?
-            .unwrap_or(NamingMode::Automatic);
-        let session_naming = lookup_toml(&data, "naming.session")
-            .and_then(toml::Value::as_str)
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| invalid("invalid naming.session"))?
-            .unwrap_or(NamingMode::Automatic);
-
-        let lifecycle_defaults = LifecycleSettings::default();
-        let lifecycle = LifecycleSettings {
-            decay_days: lookup_toml(&data, "lifecycle.decay_days")
-                .and_then(toml::Value::as_integer)
-                .map(|v| v as u32)
-                .unwrap_or(lifecycle_defaults.decay_days),
+        let naming = NamingSettings {
+            stream: get_parsed(&data, "naming.stream", NamingMode::Automatic)?,
+            session: get_parsed(&data, "naming.session", NamingMode::Automatic)?,
         };
-
-        let sync_defaults = SyncSettings::default();
+        let lifecycle = LifecycleSettings {
+            decay_days: get_u32(
+                "lifecycle.decay_days",
+                LifecycleSettings::default().decay_days,
+            ),
+        };
         let sync = SyncSettings {
-            auto_interval_minutes: lookup_toml(&data, "sync.auto_interval_minutes")
-                .and_then(toml::Value::as_integer)
-                .map(|v| v as u32)
-                .unwrap_or(sync_defaults.auto_interval_minutes),
+            auto_interval_minutes: get_u32(
+                "sync.auto_interval_minutes",
+                SyncSettings::default().auto_interval_minutes,
+            ),
         };
 
         let herdr_defaults = HerdrSettings::default();
         let herdr = HerdrSettings {
-            viewer_mode: lookup_toml(&data, "herdr.viewer.mode")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid herdr.viewer.mode"))?
-                .unwrap_or(herdr_defaults.viewer_mode),
-            viewer_placement: lookup_toml(&data, "herdr.viewer.placement")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid herdr.viewer.placement"))?
-                .unwrap_or(herdr_defaults.viewer_placement),
-            tab_naming: lookup_toml(&data, "herdr.naming.tab")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(herdr_defaults.tab_naming),
-            workspace_naming: lookup_toml(&data, "herdr.naming.workspace")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(herdr_defaults.workspace_naming),
-            cards_auto_open: lookup_toml(&data, "herdr.cards.auto_open")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid herdr.cards.auto_open"))?
-                .unwrap_or(herdr_defaults.cards_auto_open),
-            timeout_ms: lookup_toml(&data, "herdr.timeout_ms")
-                .and_then(toml::Value::as_integer)
-                .map(|v| v as u32)
-                .unwrap_or(herdr_defaults.timeout_ms),
+            viewer_mode: get_parsed(&data, "herdr.viewer.mode", herdr_defaults.viewer_mode)?,
+            viewer_placement: get_parsed(
+                &data,
+                "herdr.viewer.placement",
+                herdr_defaults.viewer_placement,
+            )?,
+            tab_naming: get_bool("herdr.naming.tab", herdr_defaults.tab_naming),
+            workspace_naming: get_bool("herdr.naming.workspace", herdr_defaults.workspace_naming),
+            cards_auto_open: get_parsed(
+                &data,
+                "herdr.cards.auto_open",
+                herdr_defaults.cards_auto_open,
+            )?,
+            timeout_ms: get_u32("herdr.timeout_ms", herdr_defaults.timeout_ms),
             pane_height_fraction: lookup_toml(&data, "herdr.pane_height_fraction")
                 .and_then(toml::Value::as_float)
                 .unwrap_or(herdr_defaults.pane_height_fraction),
         };
 
         let pi_defaults = PiSettings::default();
-        let model = match lookup_toml(&data, "pi.reporting.model") {
-            Some(value) => {
-                let table = value.as_table().expect("validated model table");
-                Some(ReportingModel {
-                    provider: table["provider"].as_str().expect("validated").into(),
-                    id: table["id"].as_str().expect("validated").into(),
-                })
+        let model = lookup_toml(&data, "pi.reporting.model").map(|value| {
+            let table = value.as_table().expect("validated model table");
+            ReportingModel {
+                provider: table["provider"].as_str().expect("validated").into(),
+                id: table["id"].as_str().expect("validated").into(),
             }
-            None => None,
-        };
+        });
         let pi = PiSettings {
-            command: lookup_toml(&data, "pi.command")
-                .and_then(toml::Value::as_str)
+            command: get_str("pi.command")
                 .map(str::to_owned)
                 .unwrap_or(pi_defaults.command),
-            session_naming: lookup_toml(&data, "pi.naming.session")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(pi_defaults.session_naming),
-            import_edits: lookup_toml(&data, "pi.naming.import_edits")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(pi_defaults.import_edits),
-            reporting_mode: lookup_toml(&data, "pi.reporting.mode")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid pi.reporting.mode"))?
-                .unwrap_or(pi_defaults.reporting_mode),
-            enrollment: lookup_toml(&data, "pi.reporting.enrollment")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid pi.reporting.enrollment"))?
-                .unwrap_or(pi_defaults.enrollment),
-            frequency: lookup_toml(&data, "pi.reporting.frequency")
-                .and_then(toml::Value::as_integer)
-                .map(|v| v as u32)
-                .unwrap_or(pi_defaults.frequency),
-            context: lookup_toml(&data, "pi.reporting.context")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid pi.reporting.context"))?
-                .unwrap_or(pi_defaults.context),
+            session_naming: get_bool("pi.naming.session", pi_defaults.session_naming),
+            import_edits: get_bool("pi.naming.import_edits", pi_defaults.import_edits),
+            reporting_mode: get_parsed(&data, "pi.reporting.mode", pi_defaults.reporting_mode)?,
+            enrollment: get_parsed(&data, "pi.reporting.enrollment", pi_defaults.enrollment)?,
+            frequency: get_u32("pi.reporting.frequency", pi_defaults.frequency),
+            context: get_parsed(&data, "pi.reporting.context", pi_defaults.context)?,
             model,
-            session_logging: lookup_toml(&data, "pi.reporting.session_logging")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(pi_defaults.session_logging),
-            debug_commands: lookup_toml(&data, "pi.reporting.debug_commands")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(pi_defaults.debug_commands),
+            session_logging: get_bool("pi.reporting.session_logging", pi_defaults.session_logging),
+            debug_commands: get_bool("pi.reporting.debug_commands", pi_defaults.debug_commands),
         };
 
         let agy_defaults = AgySettings::default();
         let agy = AgySettings {
-            command: lookup_toml(&data, "agy.command")
-                .and_then(toml::Value::as_str)
+            command: get_str("agy.command")
                 .map(str::to_owned)
                 .unwrap_or(agy_defaults.command),
-            session_naming: lookup_toml(&data, "agy.naming.session")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(agy_defaults.session_naming),
-            reporting_mode: lookup_toml(&data, "agy.reporting.mode")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid agy.reporting.mode"))?
-                .unwrap_or(agy_defaults.reporting_mode),
-            enrollment: lookup_toml(&data, "agy.reporting.enrollment")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid agy.reporting.enrollment"))?
-                .unwrap_or(agy_defaults.enrollment),
-            frequency: lookup_toml(&data, "agy.reporting.frequency")
-                .and_then(toml::Value::as_integer)
-                .map(|v| v as u32)
-                .unwrap_or(agy_defaults.frequency),
-            context: lookup_toml(&data, "agy.reporting.context")
-                .and_then(toml::Value::as_str)
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| invalid("invalid agy.reporting.context"))?
-                .unwrap_or(agy_defaults.context),
-            model: lookup_toml(&data, "agy.reporting.model")
-                .and_then(toml::Value::as_str)
-                .map(str::to_owned),
-            session_logging: lookup_toml(&data, "agy.reporting.session_logging")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(agy_defaults.session_logging),
+            session_naming: get_bool("agy.naming.session", agy_defaults.session_naming),
+            reporting_mode: get_parsed(&data, "agy.reporting.mode", agy_defaults.reporting_mode)?,
+            enrollment: get_parsed(&data, "agy.reporting.enrollment", agy_defaults.enrollment)?,
+            frequency: get_u32("agy.reporting.frequency", agy_defaults.frequency),
+            context: get_parsed(&data, "agy.reporting.context", agy_defaults.context)?,
+            model: get_str("agy.reporting.model").map(str::to_owned),
+            session_logging: get_bool(
+                "agy.reporting.session_logging",
+                agy_defaults.session_logging,
+            ),
         };
 
-        let claude_defaults = ClaudeSettings::default();
         let claude = ClaudeSettings {
-            command: lookup_toml(&data, "claude.command")
-                .and_then(toml::Value::as_str)
+            command: get_str("claude.command")
                 .map(str::to_owned)
-                .unwrap_or(claude_defaults.command),
+                .unwrap_or_else(|| ClaudeSettings::default().command),
         };
-
-        let codex_defaults = CodexSettings::default();
         let codex = CodexSettings {
-            command: lookup_toml(&data, "codex.command")
-                .and_then(toml::Value::as_str)
+            command: get_str("codex.command")
                 .map(str::to_owned)
-                .unwrap_or(codex_defaults.command),
+                .unwrap_or_else(|| CodexSettings::default().command),
         };
 
         Ok(Settings {
             catalog_root: PathBuf::from(root_val.as_str().expect("validated string")),
             frontend,
-            naming: NamingSettings {
-                stream: stream_naming,
-                session: session_naming,
-            },
+            naming,
             lifecycle,
             sync,
             herdr,
@@ -954,197 +723,169 @@ impl Config {
 
     /// Effective settings as a TOML table, including defaults for unspecified keys.
     pub fn values_toml(&self) -> Result<toml::Table> {
-        let settings = self.load()?;
-        let mode = match settings.frontend {
+        let s = self.load()?;
+        let frontend_mode = match s.frontend {
             FrontendMode::Auto => "auto".into(),
             FrontendMode::None => "none".into(),
             FrontendMode::Explicit(id) => id.to_string(),
         };
+        let cards_auto_open = match s.herdr.cards_auto_open {
+            CardMode::Automatic => "automatic",
+            CardMode::Manual => "manual",
+        };
+
         let mut root = toml::Table::new();
+        let mut set_str = |k: &str, v: String| insert_toml(&mut root, k, toml::Value::String(v));
+        set_str("catalog.root", path_text(&s.catalog_root)?.into());
+        set_str("frontend.mode", frontend_mode);
+        set_str("naming.stream", s.naming.stream.as_ref().into());
+        set_str("naming.session", s.naming.session.as_ref().into());
+        insert_toml(
+            &mut root,
+            "lifecycle.decay_days",
+            toml::Value::Integer(i64::from(s.lifecycle.decay_days)),
+        );
+        insert_toml(
+            &mut root,
+            "sync.auto_interval_minutes",
+            toml::Value::Integer(i64::from(s.sync.auto_interval_minutes)),
+        );
 
-        let mut catalog = toml::Table::new();
-        catalog.insert(
-            "root".into(),
-            toml::Value::String(path_text(&settings.catalog_root)?.into()),
+        insert_toml(
+            &mut root,
+            "herdr.viewer.mode",
+            toml::Value::String(s.herdr.viewer_mode.as_ref().into()),
         );
-        root.insert("catalog".into(), toml::Value::Table(catalog));
+        insert_toml(
+            &mut root,
+            "herdr.viewer.placement",
+            toml::Value::String(s.herdr.viewer_placement.as_ref().into()),
+        );
+        insert_toml(
+            &mut root,
+            "herdr.naming.tab",
+            toml::Value::Boolean(s.herdr.tab_naming),
+        );
+        insert_toml(
+            &mut root,
+            "herdr.naming.workspace",
+            toml::Value::Boolean(s.herdr.workspace_naming),
+        );
+        insert_toml(
+            &mut root,
+            "herdr.cards.auto_open",
+            toml::Value::String(cards_auto_open.into()),
+        );
+        insert_toml(
+            &mut root,
+            "herdr.timeout_ms",
+            toml::Value::Integer(i64::from(s.herdr.timeout_ms)),
+        );
+        insert_toml(
+            &mut root,
+            "herdr.pane_height_fraction",
+            toml::Value::Float(s.herdr.pane_height_fraction),
+        );
 
-        let mut frontend = toml::Table::new();
-        frontend.insert("mode".into(), toml::Value::String(mode));
-        root.insert("frontend".into(), toml::Value::Table(frontend));
-
-        let mut naming = toml::Table::new();
-        naming.insert(
-            "stream".into(),
-            toml::Value::String(settings.naming.stream.as_ref().into()),
+        insert_toml(&mut root, "pi.command", toml::Value::String(s.pi.command));
+        insert_toml(
+            &mut root,
+            "pi.naming.session",
+            toml::Value::Boolean(s.pi.session_naming),
         );
-        naming.insert(
-            "session".into(),
-            toml::Value::String(settings.naming.session.as_ref().into()),
+        insert_toml(
+            &mut root,
+            "pi.naming.import_edits",
+            toml::Value::Boolean(s.pi.import_edits),
         );
-        root.insert("naming".into(), toml::Value::Table(naming));
-
-        let mut lifecycle = toml::Table::new();
-        lifecycle.insert(
-            "decay_days".into(),
-            toml::Value::Integer(i64::from(settings.lifecycle.decay_days)),
+        insert_toml(
+            &mut root,
+            "pi.reporting.mode",
+            toml::Value::String(s.pi.reporting_mode.as_ref().into()),
         );
-        root.insert("lifecycle".into(), toml::Value::Table(lifecycle));
-
-        let mut sync = toml::Table::new();
-        sync.insert(
-            "auto_interval_minutes".into(),
-            toml::Value::Integer(i64::from(settings.sync.auto_interval_minutes)),
+        insert_toml(
+            &mut root,
+            "pi.reporting.enrollment",
+            toml::Value::String(s.pi.enrollment.as_ref().into()),
         );
-        root.insert("sync".into(), toml::Value::Table(sync));
-
-        let mut herdr = toml::Table::new();
-        let mut viewer = toml::Table::new();
-        viewer.insert(
-            "mode".into(),
-            toml::Value::String(settings.herdr.viewer_mode.as_ref().into()),
+        insert_toml(
+            &mut root,
+            "pi.reporting.frequency",
+            toml::Value::Integer(i64::from(s.pi.frequency)),
         );
-        viewer.insert(
-            "placement".into(),
-            toml::Value::String(settings.herdr.viewer_placement.as_ref().into()),
+        insert_toml(
+            &mut root,
+            "pi.reporting.context",
+            toml::Value::String(s.pi.context.as_ref().into()),
         );
-        herdr.insert("viewer".into(), toml::Value::Table(viewer));
-
-        let mut herdr_naming = toml::Table::new();
-        herdr_naming.insert(
-            "tab".into(),
-            toml::Value::Boolean(settings.herdr.tab_naming),
-        );
-        herdr_naming.insert(
-            "workspace".into(),
-            toml::Value::Boolean(settings.herdr.workspace_naming),
-        );
-        herdr.insert("naming".into(), toml::Value::Table(herdr_naming));
-
-        let mut cards = toml::Table::new();
-        cards.insert(
-            "auto_open".into(),
-            toml::Value::String(match settings.herdr.cards_auto_open {
-                CardMode::Automatic => "automatic".into(),
-                CardMode::Manual => "manual".into(),
-            }),
-        );
-        herdr.insert("cards".into(), toml::Value::Table(cards));
-        herdr.insert(
-            "timeout_ms".into(),
-            toml::Value::Integer(i64::from(settings.herdr.timeout_ms)),
-        );
-        herdr.insert(
-            "pane_height_fraction".into(),
-            toml::Value::Float(settings.herdr.pane_height_fraction),
-        );
-        root.insert("herdr".into(), toml::Value::Table(herdr));
-
-        let mut pi = toml::Table::new();
-        pi.insert(
-            "command".into(),
-            toml::Value::String(settings.pi.command.clone()),
-        );
-        let mut pi_naming = toml::Table::new();
-        pi_naming.insert(
-            "session".into(),
-            toml::Value::Boolean(settings.pi.session_naming),
-        );
-        pi_naming.insert(
-            "import_edits".into(),
-            toml::Value::Boolean(settings.pi.import_edits),
-        );
-        pi.insert("naming".into(), toml::Value::Table(pi_naming));
-
-        let mut reporting = toml::Table::new();
-        reporting.insert(
-            "mode".into(),
-            toml::Value::String(settings.pi.reporting_mode.as_ref().into()),
-        );
-        reporting.insert(
-            "enrollment".into(),
-            toml::Value::String(settings.pi.enrollment.as_ref().into()),
-        );
-        reporting.insert(
-            "frequency".into(),
-            toml::Value::Integer(i64::from(settings.pi.frequency)),
-        );
-        reporting.insert(
-            "context".into(),
-            toml::Value::String(settings.pi.context.as_ref().into()),
-        );
-        if let Some(model) = &settings.pi.model {
-            let mut m = toml::Table::new();
-            m.insert(
-                "provider".into(),
-                toml::Value::String(model.provider.clone()),
+        if let Some(model) = s.pi.model {
+            insert_toml(
+                &mut root,
+                "pi.reporting.model.provider",
+                toml::Value::String(model.provider),
             );
-            m.insert("id".into(), toml::Value::String(model.id.clone()));
-            reporting.insert("model".into(), toml::Value::Table(m));
+            insert_toml(
+                &mut root,
+                "pi.reporting.model.id",
+                toml::Value::String(model.id),
+            );
         }
-        reporting.insert(
-            "session_logging".into(),
-            toml::Value::Boolean(settings.pi.session_logging),
+        insert_toml(
+            &mut root,
+            "pi.reporting.session_logging",
+            toml::Value::Boolean(s.pi.session_logging),
         );
-        reporting.insert(
-            "debug_commands".into(),
-            toml::Value::Boolean(settings.pi.debug_commands),
+        insert_toml(
+            &mut root,
+            "pi.reporting.debug_commands",
+            toml::Value::Boolean(s.pi.debug_commands),
         );
-        pi.insert("reporting".into(), toml::Value::Table(reporting));
-        root.insert("pi".into(), toml::Value::Table(pi));
 
-        let mut agy = toml::Table::new();
-        agy.insert(
-            "command".into(),
-            toml::Value::String(settings.agy.command.clone()),
+        insert_toml(&mut root, "agy.command", toml::Value::String(s.agy.command));
+        insert_toml(
+            &mut root,
+            "agy.naming.session",
+            toml::Value::Boolean(s.agy.session_naming),
         );
-        let mut agy_naming = toml::Table::new();
-        agy_naming.insert(
-            "session".into(),
-            toml::Value::Boolean(settings.agy.session_naming),
+        insert_toml(
+            &mut root,
+            "agy.reporting.mode",
+            toml::Value::String(s.agy.reporting_mode.as_ref().into()),
         );
-        agy.insert("naming".into(), toml::Value::Table(agy_naming));
-
-        let mut agy_reporting = toml::Table::new();
-        agy_reporting.insert(
-            "mode".into(),
-            toml::Value::String(settings.agy.reporting_mode.as_ref().into()),
+        insert_toml(
+            &mut root,
+            "agy.reporting.enrollment",
+            toml::Value::String(s.agy.enrollment.as_ref().into()),
         );
-        agy_reporting.insert(
-            "enrollment".into(),
-            toml::Value::String(settings.agy.enrollment.as_ref().into()),
+        insert_toml(
+            &mut root,
+            "agy.reporting.frequency",
+            toml::Value::Integer(i64::from(s.agy.frequency)),
         );
-        agy_reporting.insert(
-            "frequency".into(),
-            toml::Value::Integer(i64::from(settings.agy.frequency)),
+        insert_toml(
+            &mut root,
+            "agy.reporting.context",
+            toml::Value::String(s.agy.context.as_ref().into()),
         );
-        agy_reporting.insert(
-            "context".into(),
-            toml::Value::String(settings.agy.context.as_ref().into()),
-        );
-        if let Some(model) = &settings.agy.model {
-            agy_reporting.insert("model".into(), toml::Value::String(model.clone()));
+        if let Some(model) = s.agy.model {
+            insert_toml(&mut root, "agy.reporting.model", toml::Value::String(model));
         }
-        agy_reporting.insert(
-            "session_logging".into(),
-            toml::Value::Boolean(settings.agy.session_logging),
+        insert_toml(
+            &mut root,
+            "agy.reporting.session_logging",
+            toml::Value::Boolean(s.agy.session_logging),
         );
-        agy.insert("reporting".into(), toml::Value::Table(agy_reporting));
-        root.insert("agy".into(), toml::Value::Table(agy));
 
-        let mut claude = toml::Table::new();
-        claude.insert(
-            "command".into(),
-            toml::Value::String(settings.claude.command.clone()),
+        insert_toml(
+            &mut root,
+            "claude.command",
+            toml::Value::String(s.claude.command),
         );
-        root.insert("claude".into(), toml::Value::Table(claude));
-
-        let mut codex = toml::Table::new();
-        codex.insert(
-            "command".into(),
-            toml::Value::String(settings.codex.command.clone()),
+        insert_toml(
+            &mut root,
+            "codex.command",
+            toml::Value::String(s.codex.command),
         );
-        root.insert("codex".into(), toml::Value::Table(codex));
 
         Ok(root)
     }
@@ -1798,10 +1539,7 @@ pub fn source_id(root: &Path, host: &HostIdentity) -> Result<String> {
     if !stat.is_dir() {
         return Err(invalid("catalog source must be a directory"));
     }
-    let preimage = format!(
-        "[{}, {}]",
-        crate::codec::ascii_json(path_text(&root)?),
-        crate::codec::ascii_json(host.as_str())
-    );
+    let preimage = serde_json::to_string(&[path_text(&root)?, host.as_str()])
+        .expect("string pair serialization");
     Ok(format!("{:x}", Sha256::digest(preimage.as_bytes())))
 }

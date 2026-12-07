@@ -156,42 +156,34 @@ fn card_watch_exits_at_once_when_frontend_is_not_herdr() {
 
 #[test]
 fn save_writes_streams_saved_on_hc_terminal() {
-    use crate::support::hc::{FakeCore, Reply};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
     let fixture = Fixture::new();
-    let core = FakeCore::with_handler(
-        |request, _| {
-            assert_eq!(request["method"], "terminal.label");
-            assert_eq!(request["params"]["terminal"], "t42");
-            let token = request["params"]["labels"]["streams.saved"]
-                .as_str()
-                .expect("streams.saved token")
-                .to_owned();
-            assert!(!token.is_empty());
-            Reply::Value(json!({
-                "address": "t42",
-                "state": "live",
-                "labels": { "streams.saved": token }
-            }))
-        },
-        1,
-    );
+    let hc_log = fixture.directory.path().join("hc.log");
+    let fake_hc = fixture.directory.path().join("fake-hc");
+    fs::write(
+        &fake_hc,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {:?}\n", hc_log),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
     let mut command = fixture.command();
     command
         .env("HC_TERMINAL_ID", "t42")
-        .env("HC_SOCKET", &core.socket);
+        .env("HC_BIN_PATH", &fake_hc);
     let (code, value) = fixture.cli_with(
         command,
         &["stream", "create", "--title", "Save Notice Work"],
         None,
     );
     assert_eq!(code, 0, "{value}");
-    let calls = core.finish();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1]["method"], "terminal.label");
-    assert_eq!(calls[1]["params"]["terminal"], "t42");
-    assert!(
-        calls[1]["params"]["labels"]["streams.saved"]
-            .as_str()
-            .is_some_and(|token| !token.is_empty())
-    );
+
+    let logged = fs::read_to_string(&hc_log).unwrap();
+    let line = logged.trim();
+    let token = line
+        .strip_prefix("label t42 streams.saved=")
+        .unwrap_or_else(|| panic!("unexpected hc invocation: {line:?}"));
+    assert!(!token.is_empty());
 }

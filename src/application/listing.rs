@@ -2,8 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use icu_casemap::CaseMapper;
-
 use super::{OpenedRecords, Result};
 use crate::{
     model::{Record, Session, Status, Stream},
@@ -44,7 +42,7 @@ pub fn list_streams(
     filter: StreamFilter<'_>,
     cutoff_ms: Option<u64>,
 ) -> Result<StreamList> {
-    let fold = |value: &str| CaseMapper::new().fold_string(value).into_owned();
+    let fold = |value: &str| value.to_lowercase();
     let query = filter.query.map(fold);
     let listing = opened.listing()?;
     let mut sessions_by_stream: BTreeMap<(String, String), Vec<Session>> = BTreeMap::new();
@@ -145,7 +143,7 @@ pub struct SessionList {
 }
 
 pub fn list_sessions(opened: &OpenedRecords, filter: &SessionFilter<'_>) -> Result<SessionList> {
-    let fold = |value: &str| CaseMapper::new().fold_string(value).into_owned();
+    let fold = |value: &str| value.to_lowercase();
     let query = filter.query.map(fold);
 
     let (raw_sessions, mut host_labels, unreadable) = if !filter.keys.is_empty() {

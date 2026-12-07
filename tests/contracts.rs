@@ -2,7 +2,6 @@
 //! Git publication traces remain a separate gate.
 
 mod support {
-    pub mod hc;
     pub mod herdr;
     pub mod pty;
     pub mod record_io;

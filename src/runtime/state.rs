@@ -1,6 +1,5 @@
 //! Address the existing host-local directory bindings. No native resource state.
 use super::{Result, digest, invalid, text};
-use crate::codec::ascii_json;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -24,7 +23,8 @@ impl RuntimeState {
         } else {
             base
         };
-        let key = digest(format!("[{}]", ascii_json(&host_id)).as_bytes());
+        let preimage = serde_json::to_string(&[&host_id]).expect("host_id serialization");
+        let key = digest(preimage.as_bytes());
         Ok(Self {
             root: base.join(key),
             host_id,

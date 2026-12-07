@@ -1,14 +1,14 @@
 //! Save notice on the caller's hc terminal, using the fixed `streams.saved` label.
 
-use std::{collections::BTreeMap, path::Path};
-
-use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use crate::{
-    frontend::{
-        FrontendError,
-        hc::{HcClient, HcEndpoint},
-    },
+    frontend::FrontendError,
+    process::{NativeProcessRunner, ProcessRequest, ProcessRunner},
     runtime::Result,
 };
 
@@ -31,27 +31,32 @@ pub fn notify_saved(
     if terminal.contains('/') || crate::model::check_text(terminal, "terminal", false).is_err() {
         return Err(FrontendError::invalid("invalid hc terminal identifier").into());
     }
-    let endpoint = HcEndpoint::resolve(environment, cwd)?;
-    let mut client = HcClient::connect(endpoint, None, timeout_seconds, None)?;
+    let program = environment
+        .get("HC_BIN_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("hc"));
     let token = uuid::Uuid::new_v4().to_string();
-    let params = json!({
-        "terminal": terminal,
-        "labels": {
-            SAVE_NOTICE_LABEL: token,
-        },
-    });
-    let (_, result) = client.exchange("terminal.label", &params, true);
-    let reply = result.map_err(|failure| failure.error)?;
-    let confirmed = reply.get("address").and_then(Value::as_str) == Some(terminal.as_str())
-        && reply.get("state").and_then(Value::as_str) == Some("live")
-        && reply
-            .get("labels")
-            .and_then(Value::as_object)
-            .and_then(|labels| labels.get(SAVE_NOTICE_LABEL))
-            .and_then(Value::as_str)
-            == Some(token.as_str());
-    if !confirmed {
-        return Err(FrontendError::invalid("hc save notice was not confirmed").into());
-    }
+    let label_arg = format!("{SAVE_NOTICE_LABEL}={token}");
+    let env: BTreeMap<OsString, OsString> = environment
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    let request = ProcessRequest {
+        program,
+        args: vec![
+            OsString::from("label"),
+            OsString::from(terminal),
+            OsString::from(label_arg),
+        ],
+        cwd: Some(cwd.to_path_buf()),
+        input: None,
+        env,
+        allowed: vec![0],
+        timeout: timeout_seconds,
+    };
+    NativeProcessRunner
+        .run(&request)
+        .map_err(|error| FrontendError::invalid(error.message))?;
     Ok(())
 }

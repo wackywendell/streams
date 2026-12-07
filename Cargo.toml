@@ -19,7 +19,6 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-core = "0.3"
-icu_casemap = "2"
 libc = "0.2"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 percent-encoding = "2"
@@ -34,12 +33,9 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
-toml = "=0.8.23"
+toml = "0.8"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 strum = { version = "0.28.0", features = ["derive"] }
-
-[build-dependencies]
-sha2 = "0.10"
 
 [dev-dependencies]
 vt100 = "0.15"

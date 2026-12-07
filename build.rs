@@ -1,16 +1,9 @@
-//! Embed a digest of the Rust sources and bundle static integration assets.
+//! Bundle static integration assets for `streams setup`.
 //!
-//! The Pi extension computes the same source digest over its checkout and refuses
-//! a binary built from other sources (`checkoutSource` in
-//! `extensions/stream-checkpoint/streams-bin.ts`). Both sides hash `Cargo.toml`,
-//! `Cargo.lock`, `build.rs` and every file under `src/`, sorted by `/`-separated
-//! relative path, each as `path NUL length NUL bytes`.
-//!
-//! Static assets for `streams setup` (`skills/streams`, `integrations/herdr-app`,
+//! Static assets (`skills/streams`, `integrations/herdr-app`,
 //! `integrations/agy-plugin`, and `prompts/reporting.mjs`) are generated into
 //! `$OUT_DIR/embedded_assets.rs` via `include_bytes!`.
 
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     env,
@@ -18,47 +11,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-
-fn files(root: &Path, relative: &str, out: &mut Vec<String>) {
-    for entry in fs::read_dir(root.join(relative)).expect("read source directory") {
-        let entry = entry.expect("read source entry");
-        let name = format!(
-            "{relative}/{}",
-            entry.file_name().to_str().expect("UTF-8 source path")
-        );
-        if entry.file_type().expect("source file type").is_dir() {
-            files(root, &name, out);
-        } else {
-            out.push(name);
-        }
-    }
-}
-
-fn emit_source_digest(root: &Path) {
-    let mut paths = vec![
-        "Cargo.toml".to_string(),
-        "Cargo.lock".into(),
-        "build.rs".into(),
-    ];
-    files(root, "src", &mut paths);
-    paths.sort();
-    let mut hash = Sha256::new();
-    for path in &paths {
-        let bytes = fs::read(root.join(path)).expect("read source file");
-        hash.update(format!("{path}\0{}\0", bytes.len()));
-        hash.update(&bytes);
-    }
-    // A directory is scanned recursively, so added and removed files rerun this too.
-    for path in ["Cargo.toml", "Cargo.lock", "build.rs", "src"] {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    let digest: String = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    println!("cargo:rustc-env=STREAMS_SOURCE_DIGEST={digest}");
-}
 
 struct AssetSpec {
     dest: String,
@@ -198,7 +150,8 @@ fn write_bundle(code: &mut String, name: &str, mut assets: Vec<AssetSpec>) {
     writeln!(code, "];\n").unwrap();
 }
 
-fn emit_embedded_assets(root: &Path) {
+fn main() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut watched = BTreeSet::new();
 
     // Shared Streams agent skill (`skills/streams`)
@@ -328,10 +281,4 @@ fn emit_embedded_assets(root: &Path) {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("embedded_assets.rs"), code).expect("write embedded_assets.rs");
-}
-
-fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    emit_source_digest(root);
-    emit_embedded_assets(root);
 }
