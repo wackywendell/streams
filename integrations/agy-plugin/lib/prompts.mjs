@@ -1,6 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
-import { isDeepStrictEqual } from "node:util";
+import { existsSync } from "node:fs";
 
 const installedPromptsUrl = new URL("./reporting-prompts.mjs", import.meta.url);
 const repoPromptsUrl = new URL("../../../prompts/reporting.mjs", import.meta.url);
@@ -13,86 +11,24 @@ const {
   buildTaskSystemPrompt,
 } = await import(existsSync(installedPromptsUrl) ? installedPromptsUrl.href : repoPromptsUrl.href);
 
-export const REPORT_STATUSES = ["active", "waiting", "blocked", "parked", "done"];
-export const REFERENCE_KINDS = ["document", "pr", "issue", "link"];
-export const REFERENCE_ROLES = ["deliverable", "dependency", "brief", "background"];
-export const REFERENCE_STATUSES = ["active", "fulfilled", "dropped"];
-
-const UNSAFE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
-
-export function isReferenceText(value) {
-  return (
-    typeof value === "string" &&
-    value.trim().length > 0 &&
-    value.isWellFormed() &&
-    !UNSAFE_CHAR_RE.test(value)
-  );
-}
-
-function cleanText(value) {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 && isReferenceText(trimmed) ? trimmed : null;
-}
-
-export function referenceUrl(value) {
-  if (!isReferenceText(value)) return false;
-  try {
-    const url = new URL(value);
-    return (url.protocol === "http:" || url.protocol === "https:") && Boolean(url.hostname);
-  } catch {
-    return false;
-  }
-}
-
-function realpathOrOriginal(target) {
-  try {
-    return realpathSync(target);
-  } catch {
-    return target;
-  }
-}
-
-export function normalizeDocumentKey(directoryPath, rawPath) {
-  if (!directoryPath || !isReferenceText(rawPath)) return null;
-  const root = realpathOrOriginal(resolve(directoryPath));
-  const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(root, rawPath);
-  const resolved = realpathOrOriginal(candidate);
-  const rel = relative(root, resolved);
-  if (!rel || rel === "." || rel.startsWith(`..${sep}`) || rel === ".." || isAbsolute(rel)) {
-    return null;
-  }
-  return rel.split(sep).join("/");
-}
-
-export function canAutoEditStreamTitle(stream, naming) {
-  return !stream.title.manual && naming.stream === "automatic";
-}
-
-export function canAutoEditStreamGoal(stream) {
-  return !stream.goal?.manual;
-}
-
-export function canAutoEditSessionTitle(session, naming) {
-  return !session.title.manual && naming.session === "automatic";
-}
-
-export function automaticStreamFieldNames(context) {
-  if (!context.stream) return [];
-  const fields = [];
-  if (canAutoEditStreamTitle(context.stream, context.naming)) fields.push("title");
-  if (canAutoEditStreamGoal(context.stream)) fields.push("goal");
-  return fields;
-}
-
-export function automaticSessionFieldNames(context) {
-  if (!context.session) return [];
-  const fields = [];
-  if (canAutoEditSessionTitle(context.session, context.naming)) fields.push("title");
-  fields.push("status", "recap", "next");
-  if (context.session.directory?.repository) fields.push("branch");
-  return fields;
-}
+const installedEditsUrl = new URL("./shared/report-edits.mjs", import.meta.url);
+const repoEditsUrl = new URL("../../../shared/report-edits.mjs", import.meta.url);
+export const {
+  REPORT_STATUSES,
+  REFERENCE_KINDS,
+  REFERENCE_ROLES,
+  REFERENCE_STATUSES,
+  isReferenceText,
+  referenceUrl,
+  normalizeDocumentKey,
+  canAutoEditStreamTitle,
+  canAutoEditStreamGoal,
+  canAutoEditSessionTitle,
+  automaticStreamFieldNames,
+  automaticSessionFieldNames,
+  buildSessionReportEdit,
+  buildStreamReportEdit,
+} = await import(existsSync(installedEditsUrl) ? installedEditsUrl.href : repoEditsUrl.href);
 
 const textPairSchema = (textDesc, shortDesc) => ({
   type: "object",
@@ -358,153 +294,4 @@ export function normalizeInferenceOutput(request, raw) {
     delete value.changes.status;
   }
   return value;
-}
-
-function textPairFromInput(current, input, clearable) {
-  if (input === undefined) return undefined;
-  if (input === null) return clearable ? null : undefined;
-  if (typeof input !== "object" || Array.isArray(input)) return undefined;
-  const nextText = cleanText(input.text);
-  if (!nextText) return clearable ? null : undefined;
-  const hasShort = Object.hasOwn(input, "short") && input.short !== undefined;
-  const nextShort = hasShort
-    ? cleanText(input.short)
-    : nextText !== current?.text
-      ? null
-      : (current?.short ?? null);
-  return { text: nextText, short: nextShort };
-}
-
-export function buildSessionReportEdit(session, naming, rawChanges, rawProposals) {
-  const changes = {};
-  const before = {};
-
-  if (Object.hasOwn(rawChanges, "title") && canAutoEditSessionTitle(session, naming)) {
-    const nextText = cleanText(rawChanges.title);
-    if (nextText && nextText !== session.title.text) {
-      changes.title = { text: nextText, manual: false };
-      before.title = structuredClone(session.title);
-    }
-  }
-
-  if (
-    Object.hasOwn(rawChanges, "status") &&
-    typeof rawChanges.status === "string" &&
-    REPORT_STATUSES.includes(rawChanges.status) &&
-    rawChanges.status !== session.status
-  ) {
-    changes.status = rawChanges.status;
-    before.status = session.status;
-  }
-
-  for (const field of ["recap", "next"]) {
-    if (!Object.hasOwn(rawChanges, field)) continue;
-    const next = textPairFromInput(session[field], rawChanges[field], field === "next");
-    if (next !== undefined && !isDeepStrictEqual(next, session[field])) {
-      changes[field] = next;
-      before[field] = structuredClone(session[field]);
-    }
-  }
-
-  if (Object.hasOwn(rawChanges, "branch") && session.directory?.repository) {
-    const nextBranch = cleanText(rawChanges.branch);
-    if (nextBranch && nextBranch !== session.directory.repository.branch) {
-      changes.directory = {
-        path: session.directory.path,
-        repository: {
-          ...session.directory.repository,
-          branch: nextBranch,
-        },
-      };
-      before.directory = structuredClone(session.directory);
-    }
-  }
-
-  if (Array.isArray(rawProposals) && rawProposals.length > 0) {
-    const refChanges = {};
-    const refBefore = {};
-    const seen = new Set();
-
-    for (const raw of rawProposals) {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-      const { kind, role, status } = raw;
-      if (!REFERENCE_KINDS.includes(kind)) continue;
-      if (typeof raw.key !== "string" || !raw.key.trim()) continue;
-      const name = cleanText(raw.name);
-      const purpose = cleanText(raw.purpose);
-      if (!name || !purpose || !REFERENCE_ROLES.includes(role) || !REFERENCE_STATUSES.includes(status)) {
-        continue;
-      }
-
-      let normalizedKey;
-      if (kind === "document") {
-        normalizedKey = normalizeDocumentKey(session.directory?.path, raw.key.trim());
-        if (!normalizedKey) continue;
-      } else {
-        const trimmed = raw.key.trim();
-        if (!referenceUrl(trimmed)) continue;
-        normalizedKey = trimmed;
-      }
-
-      if (seen.has(normalizedKey)) continue;
-      seen.add(normalizedKey);
-
-      const existing = session.references?.[normalizedKey] ?? null;
-      if (existing?.status === "dropped") continue;
-
-      let desired;
-      if (existing?.manual) {
-        if (status === existing.status) continue;
-        desired = {
-          kind: existing.kind,
-          name: existing.name,
-          purpose: existing.purpose,
-          role: existing.role,
-          status,
-          manual: true,
-        };
-      } else {
-        desired = { kind, name, purpose, role, status, manual: false };
-        if (existing && isDeepStrictEqual(existing, desired)) continue;
-      }
-
-      refChanges[normalizedKey] = desired;
-      refBefore[normalizedKey] = existing ? structuredClone(existing) : null;
-    }
-
-    if (Object.keys(refChanges).length > 0) {
-      changes.references = refChanges;
-      before.references = refBefore;
-    }
-  }
-
-  if (Object.keys(changes).length === 0) return null;
-  return { changes, before };
-}
-
-export function buildStreamReportEdit(stream, naming, rawChanges) {
-  const changes = {};
-  const before = {};
-
-  if (Object.hasOwn(rawChanges, "title") && canAutoEditStreamTitle(stream, naming)) {
-    const nextText = cleanText(rawChanges.title);
-    if (nextText && nextText !== stream.title.text) {
-      changes.title = { text: nextText, manual: false };
-      before.title = structuredClone(stream.title);
-    }
-  }
-
-  if (Object.hasOwn(rawChanges, "goal") && canAutoEditStreamGoal(stream)) {
-    const pair = textPairFromInput(stream.goal, rawChanges.goal, false);
-    if (pair) {
-      const nextGoal = { ...pair, manual: false };
-      if (!isDeepStrictEqual(nextGoal, stream.goal)) {
-        changes.goal = nextGoal;
-        before.goal = structuredClone(stream.goal);
-      }
-    }
-  }
-
-  if (Object.keys(changes).length === 0) return null;
-  return { changes, before };
 }

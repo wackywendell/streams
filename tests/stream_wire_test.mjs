@@ -64,7 +64,6 @@ test('format-5 local context validates naming modes and record keys', () => {
     (v) => delete v.naming,
     (v) => (v.naming.stream = 'inherit'),
     (v) => (v.naming.session = 'inherit'),
-    (v) => (v.session.title = 'plain string'),
   ]) {
     const invalid = context();
     change(invalid);

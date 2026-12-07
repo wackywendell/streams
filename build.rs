@@ -1,7 +1,7 @@
 //! Bundle static integration assets for `streams setup`.
 //!
 //! Static assets (`skills/streams`, `integrations/herdr-app`,
-//! `integrations/agy-plugin`, and `prompts/reporting.mjs`) are generated into
+//! `integrations/agy-plugin`, and `prompts/reporting.mjs`, `shared/*.mjs`) are generated into
 //! `$OUT_DIR/embedded_assets.rs` via `include_bytes!`.
 
 use std::{
@@ -236,6 +236,22 @@ fn main() {
         root,
         "prompts/reporting.mjs",
         "lib/reporting-prompts.mjs",
+        false,
+        &mut agy,
+        &mut watched,
+    );
+    push_exact_file(
+        root,
+        "shared/streams-cli.mjs",
+        "lib/shared/streams-cli.mjs",
+        false,
+        &mut agy,
+        &mut watched,
+    );
+    push_exact_file(
+        root,
+        "shared/report-edits.mjs",
+        "lib/shared/report-edits.mjs",
         false,
         &mut agy,
         &mut watched,

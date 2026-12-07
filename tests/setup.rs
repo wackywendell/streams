@@ -145,6 +145,16 @@ fn setup_auto_detects_components_and_is_idempotent() {
         fs::read(agy_dir.join("lib/reporting-prompts.mjs")).unwrap(),
         fs::read(repo_prompts).unwrap()
     );
+    for shared in ["streams-cli.mjs", "report-edits.mjs"] {
+        let repo_shared = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("shared")
+            .join(shared);
+        assert_eq!(
+            fs::read(agy_dir.join("lib/shared").join(shared)).unwrap(),
+            fs::read(repo_shared).unwrap()
+        );
+    }
+    assert!(herdr_dir.join("projections.js").is_file());
     for script in [
         "pre-invocation.mjs",
         "session-start.mjs",
