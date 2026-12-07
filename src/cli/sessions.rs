@@ -469,6 +469,15 @@ impl App {
             )));
         }
         let launch = LaunchSessionCommand::for_session_with_settings(&session, opened.settings())?;
+        let session_key = session.key().to_string();
+        let stream_key = format!("{}/{}", session.host_id, session.stream_id);
+        let _ = streams::runtime::hc::label_session_terminal(
+            &self.environment,
+            workdir,
+            &session_key,
+            &stream_key,
+            2.0,
+        );
         let argv = launch.argv();
         let error = Command::new(&argv[0])
             .args(&argv[1..])

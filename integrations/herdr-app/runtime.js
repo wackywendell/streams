@@ -21,7 +21,8 @@ import {
   notify as herdrNotify,
 } from "herdr";
 import {
-  resolveTabRenameTarget,
+  resolveTabRenameTargets,
+  resolveSpaceRenameTargets,
   runningSessionTerminals,
   StreamsCoordinator,
 } from "./state.js";
@@ -29,7 +30,8 @@ import {
 let lastWindowActive = false;
 let lastWindowVisible = true;
 let lastScheduledObsKey = null;
-let lastTabRenameAttempt = null;
+const lastTabRenameAttempts = new Map();
+const lastSpaceRenameAttempts = new Map();
 let mountedSidebars = 0;
 const mountedFrames = new Set();
 
@@ -217,6 +219,16 @@ function readSharedString(key) {
   }
 }
 
+function readSharedObject(key) {
+  if (checking()) return null;
+  try {
+    const val = shared(key);
+    return val && typeof val === "object" && !Array.isArray(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
 export const coordinator = new StreamsCoordinator({
   exec: (cmd, args, opts = {}) =>
     exec(cmd, args, {
@@ -227,10 +239,19 @@ export const coordinator = new StreamsCoordinator({
   notifyToast: (n) => herdrNotify(n),
   initialPreferredView: readSharedString("streams.preferredView") ?? "session",
   initialHostScope: readSharedString("streams.hostScope") ?? "local",
+  initialSpaceBindings: readSharedObject("streams.spaceBindings"),
   onPreferenceChange: (key, value) => {
     if (checking()) return;
     try {
       setShared(`streams.${key}`, value);
+    } catch {
+      // Non-fatal in check/test mode
+    }
+  },
+  onSpaceBindingsChange: (bindings) => {
+    if (checking()) return;
+    try {
+      setShared("streams.spaceBindings", bindings);
     } catch {
       // Non-fatal in check/test mode
     }
@@ -308,34 +329,70 @@ export function resetRuntimeStateForTest() {
   lastWindowActive = false;
   lastWindowVisible = true;
   lastScheduledObsKey = null;
-  lastTabRenameAttempt = null;
+  lastTabRenameAttempts.clear();
+  lastSpaceRenameAttempts.clear();
   mountedSidebars = 0;
   mountedFrames.clear();
   sidebarWaiters.clear();
   frameWaiters.clear();
   coordinator.openReferences.clear();
+  coordinator.spaceBindings.clear();
+  coordinator._spaceBindingCreatedAt.clear();
+  coordinator.launchingSessions.clear();
 }
 
-export function syncActiveTabName(snap) {
+export function syncSpaceAndTabNames(snap) {
+  if (!snap) return;
   const runningByTerm = runningSessionTerminals({
     ...snap,
     staleSessionKeys: coordinator.staleSessionKeys,
   });
-  const target = resolveTabRenameTarget({
-    activeTab: snap.activeTab,
-    visibleTerminals: snap.visibleTerminals,
+  const isMachineReady = (machine) => coordinator.isMachineReady(machine);
+
+  const tabTargets = resolveTabRenameTargets({
+    spaces: snap.allSpaces ?? [],
+    panes: snap.panes ?? [],
     runningByTerm,
     sessions: coordinator.sessions,
     tabNaming: coordinator.tabNaming,
+    isMachineReady,
   });
-  if (!target) {
-    lastTabRenameAttempt = null;
-    return;
+  const neededTabIds = new Set(tabTargets.map((t) => t.tabId));
+  for (const tabId of [...lastTabRenameAttempts.keys()]) {
+    if (!neededTabIds.has(tabId)) lastTabRenameAttempts.delete(tabId);
   }
-  const key = `${target.tabId}\0${target.currentName}\0${target.desiredName}`;
-  if (lastTabRenameAttempt === key) return;
-  lastTabRenameAttempt = key;
-  run("tab.rename", { id: target.tabId, name: target.desiredName });
+  for (const target of tabTargets) {
+    const key = `${target.currentName}\0${target.desiredName}`;
+    if (lastTabRenameAttempts.get(target.tabId) === key) continue;
+    lastTabRenameAttempts.set(target.tabId, key);
+    run("tab.rename", { id: target.tabId, name: target.desiredName });
+  }
+
+  const spaceTargets = resolveSpaceRenameTargets({
+    spaces: snap.allSpaces ?? [],
+    panes: snap.panes ?? [],
+    terminalList: snap.terminalList ?? [],
+    runningByTerm,
+    sessions: coordinator.sessions,
+    streams: coordinator.streams,
+    spaceBindings: coordinator.spaceBindings,
+    workspaceNaming: coordinator.workspaceNaming,
+    isMachineReady,
+  });
+  const neededSpaceIds = new Set(spaceTargets.map((s) => s.spaceId));
+  for (const spaceId of [...lastSpaceRenameAttempts.keys()]) {
+    if (!neededSpaceIds.has(spaceId)) lastSpaceRenameAttempts.delete(spaceId);
+  }
+  for (const target of spaceTargets) {
+    const key = `${target.currentName}\0${target.desiredName}`;
+    if (lastSpaceRenameAttempts.get(target.spaceId) === key) continue;
+    lastSpaceRenameAttempts.set(target.spaceId, key);
+    run("space.rename", { id: target.spaceId, name: target.desiredName });
+  }
+}
+
+export function syncActiveTabName(snap) {
+  return syncSpaceAndTabNames(snap);
 }
 
 export function scheduleObserve(view, cx, snap, opts = {}) {

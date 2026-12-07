@@ -355,6 +355,145 @@ export function runningSessionTerminals({
   return running;
 }
 
+function isInteractiveShell(pane, term) {
+  return Boolean(pane?.program?.shell === true || term?.program?.shell === true);
+}
+
+/**
+ * Return true when `argv` is a `streams [session] resume <sessionKey>` invocation.
+ */
+export function isResumeArgvForSession(argv, sessionKey) {
+  if (!Array.isArray(argv) || !sessionKey || argv.length < 3) return false;
+  const bin = typeof argv[0] === "string" ? argv[0].trim() : "";
+  const base = bin.includes("/") ? bin.slice(bin.lastIndexOf("/") + 1) : bin;
+  if (base !== "streams") return false;
+  if (argv.at(-1) !== sessionKey) return false;
+  if (argv.length >= 4 && argv.at(-3) === "session" && argv.at(-2) === "resume") return true;
+  if (argv.length >= 3 && argv.at(-2) === "resume") return true;
+  return false;
+}
+
+function isLiveTerminalForSession(term, pane, ag, sessionKey) {
+  if (!term || (term.state && term.state !== "live")) return false;
+  if (isInteractiveShell(pane, term)) return false;
+  const labels = term.labels;
+  if (labels && Object.hasOwn(labels, LABEL_SESSION)) {
+    const raw = labels[LABEL_SESSION];
+    return typeof raw === "string" && raw.trim() === sessionKey;
+  }
+  const hasLiveAgent = Boolean(
+    ag?.app ||
+      ag?.program?.agent === true ||
+      pane?.app ||
+      pane?.program?.agent === true ||
+      term?.app ||
+      term?.program?.agent === true
+  );
+  if (hasLiveAgent) return false;
+  return isResumeArgvForSession(term.argv, sessionKey);
+}
+
+/**
+ * Find an existing live enrolled pane OR a live launching terminal for `sessionKey` so repeated
+ * Resume clicks focus the existing pane instead of spawning duplicates while an agent boots.
+ */
+export function findActiveOrLaunchingSessionTarget({
+  sessionKey,
+  targetMachine = null,
+  panes = [],
+  terminalList = [],
+  agents = [],
+  trackedLaunch = null,
+} = {}) {
+  if (!sessionKey) return null;
+  const enrolled = findLivePaneForSession({ sessionKey, panes, terminalList, agents });
+  if (enrolled) {
+    return {
+      kind: "enrolled",
+      pane: enrolled.pane ?? null,
+      terminal: enrolled.terminal ?? null,
+      tab: enrolled.tab ?? null,
+    };
+  }
+
+  const paneByTerm = new Map();
+  for (const pane of panes ?? []) {
+    const addr = parseTerminalAddress(pane?.terminal ?? pane?.content?.terminal)?.address;
+    if (addr && !paneByTerm.has(addr)) paneByTerm.set(addr, pane);
+  }
+  const agentByTerm = new Map();
+  for (const ag of agents ?? []) {
+    const addr = parseTerminalAddress(ag?.address ?? ag?.terminal)?.address;
+    if (addr && !agentByTerm.has(addr)) agentByTerm.set(addr, ag);
+  }
+  const termByAddr = new Map();
+  for (const term of terminalList ?? []) {
+    const parsed = parseTerminalAddress(term);
+    if (parsed) termByAddr.set(parsed.address, term);
+  }
+
+  if (trackedLaunch?.terminal) {
+    const addr = parseTerminalAddress(trackedLaunch.terminal)?.address ?? trackedLaunch.terminal;
+    const term = termByAddr.get(addr);
+    if (term) {
+      if (isLiveTerminalForSession(term, paneByTerm.get(addr), agentByTerm.get(addr), sessionKey)) {
+        const pane = paneByTerm.get(addr);
+        return {
+          kind: "launching",
+          pane: pane?.pane ?? trackedLaunch.pane ?? null,
+          terminal: addr,
+          tab: pane?.tab ?? trackedLaunch.tab ?? null,
+        };
+      }
+    } else if (!trackedLaunch.seenInTerminals) {
+      return {
+        kind: "launching",
+        pane: trackedLaunch.pane ?? null,
+        terminal: addr,
+        tab: trackedLaunch.tab ?? null,
+      };
+    }
+  }
+
+  const machine = targetMachine ?? null;
+  for (const term of terminalList ?? []) {
+    const parsed = parseTerminalAddress(term);
+    if (!parsed || parsed.machine !== machine) continue;
+    const addr = parsed.address;
+    if (!isLiveTerminalForSession(term, paneByTerm.get(addr), agentByTerm.get(addr), sessionKey)) {
+      continue;
+    }
+    const pane = paneByTerm.get(addr);
+    return {
+      kind: "launching",
+      pane: pane?.pane ?? null,
+      terminal: addr,
+      tab: pane?.tab ?? null,
+    };
+  }
+  return null;
+}
+
+function normalizePath(pathStr) {
+  if (typeof pathStr !== "string") return null;
+  const trimmed = pathStr.trim();
+  if (!trimmed) return null;
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "");
+}
+
+function pathMatchesDirectory(candidatePath, sessionCwd, sessionRepoRoot) {
+  const normCandidate = normalizePath(candidatePath);
+  if (!normCandidate) return false;
+  const normCwd = normalizePath(sessionCwd);
+  if (normCwd && normCandidate === normCwd) return true;
+  const normRepo = normalizePath(sessionRepoRoot);
+  if (normRepo) {
+    if (normCandidate === normRepo || normCandidate.startsWith(`${normRepo}/`)) return true;
+  }
+  return false;
+}
+
 /**
  * Find the unqualified space key for `streamKey` from the `herdr.space` label of any terminal
  * on `machine` (`null` for local) labelled `streams.stream=<streamKey>`. Returns null when none exists.
@@ -365,12 +504,140 @@ export function findSpaceForStream(terminalList, streamKey, machine = null) {
   for (const term of terminalList) {
     const parsed = parseTerminalAddress(term);
     if (!parsed || parsed.machine !== targetMachine) continue;
+    if (term.state && term.state !== "live") continue;
     if (term.labels?.[LABEL_STREAM] !== streamKey) continue;
     const space = term.labels?.[LABEL_HERDR_SPACE];
     if (typeof space === "string" && space.trim().length > 0) {
       return unqualifyForMachine(space.trim(), targetMachine);
     }
   }
+  return null;
+}
+
+/**
+ * Resolve the desktop-qualified Space ID where a resumed Session for `streamKey` should open:
+ *   1. A live Space explicitly bound to `streamKey` in `spaceBindings`
+ *   2. A live Space on `targetMachine` already holding a live terminal for `streamKey`
+ *      (preferring a single-Stream Space when multiple match)
+ *   3. A live Space on `targetMachine` whose name matches `streamTitle` and whose folder
+ *      matches `sessionCwd` or `sessionRepoRoot` (and not occupied by another Stream)
+ *   4. Otherwise null (caller creates a new Space via `space.new`).
+ */
+export function findTargetSpaceForStream({
+  streamKey,
+  streamTitle = "",
+  sessionCwd = null,
+  sessionRepoRoot = null,
+  targetMachine = null,
+  spaces = [],
+  panes = [],
+  terminalList = [],
+  agents = [],
+  sessions = null,
+  spaceBindings = null,
+} = {}) {
+  if (!streamKey) return null;
+  const machine = targetMachine ?? null;
+  const liveSpaces = (spaces ?? []).filter((s) => s?.id && (s.machine ?? null) === machine);
+  const liveSpaceById = new Map(liveSpaces.map((s) => [s.id, s]));
+
+  // 1. Explicit Space binding (created by Streams via `space.new`).
+  if (spaceBindings) {
+    const entries =
+      spaceBindings instanceof Map ? spaceBindings.entries() : Object.entries(spaceBindings);
+    for (const [spaceId, boundStream] of entries) {
+      if (boundStream === streamKey && liveSpaceById.has(spaceId)) {
+        return spaceId;
+      }
+    }
+  }
+
+  // Fallback when caller has no `spaces()` snapshot (e.g. headless test with only `terminalList`).
+  if (liveSpaces.length === 0) {
+    const fromLabel = findSpaceForStream(terminalList, streamKey, machine);
+    return fromLabel ? qualifyForMachine(fromLabel, machine) : null;
+  }
+
+  const tabToSpace = new Map();
+  for (const space of liveSpaces) {
+    for (const tab of space.tabs ?? []) {
+      const tabId = typeof tab === "string" ? tab : tab?.id;
+      if (tabId) tabToSpace.set(tabId, space.id);
+    }
+  }
+  const termByAddr = new Map();
+  for (const term of terminalList ?? []) {
+    const parsed = parseTerminalAddress(term);
+    if (parsed && parsed.machine === machine) termByAddr.set(parsed.address, term);
+  }
+  const paneByTerm = new Map();
+  const panesBySpace = new Map();
+  for (const pane of panes ?? []) {
+    if (!pane) continue;
+    const addr = parseTerminalAddress(pane.terminal ?? pane.content?.terminal)?.address;
+    if (addr && !paneByTerm.has(addr)) paneByTerm.set(addr, pane);
+    const spaceId = pane.tab ? tabToSpace.get(pane.tab) : null;
+    if (spaceId) {
+      const list = panesBySpace.get(spaceId) ?? [];
+      list.push(pane);
+      panesBySpace.set(spaceId, list);
+    }
+  }
+
+  const runningByTerm = runningSessionTerminals({ terminalList, panes, agents });
+  const streamsBySpace = new Map();
+  const recordSpaceStream = (spaceId, stKey) => {
+    if (!spaceId || !stKey || !liveSpaceById.has(spaceId)) return;
+    let set = streamsBySpace.get(spaceId);
+    if (!set) {
+      set = new Set();
+      streamsBySpace.set(spaceId, set);
+    }
+    set.add(stKey);
+  };
+
+  for (const [addr, term] of termByAddr) {
+    if (term.state && term.state !== "live") continue;
+    const pane = paneByTerm.get(addr);
+    if (isInteractiveShell(pane, term)) continue;
+    const sk = runningByTerm.get(addr) ?? term.labels?.[LABEL_SESSION]?.trim() ?? null;
+    const stKey =
+      (sk ? sessions?.get?.(sk)?.stream : null) ?? term.labels?.[LABEL_STREAM]?.trim() ?? null;
+    if (!stKey) continue;
+    const paneSpaceId = pane?.tab ? tabToSpace.get(pane.tab) : null;
+    const labelSpaceRaw = term.labels?.[LABEL_HERDR_SPACE]?.trim() ?? null;
+    const spaceId =
+      paneSpaceId ?? (labelSpaceRaw ? qualifyForMachine(labelSpaceRaw, machine) : null);
+    recordSpaceStream(spaceId, stKey);
+  }
+
+  // 2. Existing Space with a live terminal for this Stream (preferring single-Stream Spaces).
+  let firstMultiMatch = null;
+  for (const space of liveSpaces) {
+    const stSet = streamsBySpace.get(space.id);
+    if (!stSet || !stSet.has(streamKey)) continue;
+    if (stSet.size === 1) return space.id;
+    if (!firstMultiMatch) firstMultiMatch = space.id;
+  }
+  if (firstMultiMatch) return firstMultiMatch;
+
+  // 3. Name + dir/repo match (excluding Spaces occupied by other Streams).
+  const targetName = typeof streamTitle === "string" ? streamTitle.trim().toLowerCase() : "";
+  if (targetName && (sessionCwd || sessionRepoRoot)) {
+    for (const space of liveSpaces) {
+      const stSet = streamsBySpace.get(space.id);
+      if (stSet && stSet.size > 0 && !stSet.has(streamKey)) continue;
+      if ((space.name ?? "").trim().toLowerCase() !== targetName) continue;
+      const spaceFolders = [space.folder];
+      for (const pane of panesBySpace.get(space.id) ?? []) {
+        if (pane.cwd) spaceFolders.push(pane.cwd);
+      }
+      if (spaceFolders.some((f) => pathMatchesDirectory(f, sessionCwd, sessionRepoRoot))) {
+        return space.id;
+      }
+    }
+  }
+
   return null;
 }
 
@@ -1147,7 +1414,8 @@ export function resolveSidebarView({
 }
 
 /**
- * Determine whether the active `herdr-app` tab should be renamed to match its enrolled Session title.
+ * Determine whether a `herdr-app` tab should be renamed to match its enrolled Session title.
+ * Follows `docs/name-ownership.md`: only the tab's actual first layout pane owns the tab name.
  */
 export function resolveTabRenameTarget({
   activeTab,
@@ -1157,22 +1425,137 @@ export function resolveTabRenameTarget({
   tabNaming = true,
 }) {
   if (!tabNaming || !activeTab?.id) return null;
-  for (const termKey of visibleTerminals) {
-    const sessionKey = runningByTerm?.get?.(termKey);
-    const session = sessionKey ? sessions?.get?.(sessionKey) : null;
-    if (session?.title) {
-      const desired = session.title.trim();
-      if (desired && activeTab.name !== desired) {
-        return {
-          tabId: activeTab.id,
-          currentName: activeTab.name ?? "",
-          desiredName: desired,
-        };
-      }
-      return null;
-    }
+  const firstTerm = visibleTerminals[0];
+  if (!firstTerm) return null;
+  const sessionKey = runningByTerm?.get?.(firstTerm);
+  const session = sessionKey ? sessions?.get?.(sessionKey) : null;
+  if (!session?.title) return null;
+  const desired = session.title.trim();
+  if (desired && activeTab.name !== desired) {
+    return {
+      tabId: activeTab.id,
+      currentName: activeTab.name ?? "",
+      desiredName: desired,
+    };
   }
   return null;
+}
+
+/**
+ * Determine every `herdr-app` tab across ready Spaces whose actual first layout pane is an
+ * enrolled Session with a differing title.
+ */
+export function resolveTabRenameTargets({
+  spaces = [],
+  panes = [],
+  runningByTerm,
+  sessions,
+  tabNaming = true,
+  isMachineReady = () => true,
+} = {}) {
+  if (!tabNaming) return [];
+  const firstPaneByTab = new Map();
+  for (const pane of panes ?? []) {
+    if (pane?.tab && !firstPaneByTab.has(pane.tab)) {
+      firstPaneByTab.set(pane.tab, pane);
+    }
+  }
+  const targets = [];
+  for (const space of spaces ?? []) {
+    if (!space?.id || !isMachineReady(space.machine ?? null)) continue;
+    for (const tab of space.tabs ?? []) {
+      if (!tab?.id) continue;
+      const firstPane = firstPaneByTab.get(tab.id);
+      const firstTerm = firstPane
+        ? parseTerminalAddress(firstPane.terminal ?? firstPane.content?.terminal)?.address ?? null
+        : null;
+      if (!firstTerm) continue;
+      const target = resolveTabRenameTarget({
+        activeTab: tab,
+        visibleTerminals: [firstTerm],
+        runningByTerm,
+        sessions,
+        tabNaming,
+      });
+      if (target) targets.push(target);
+    }
+  }
+  return targets;
+}
+
+/**
+ * Determine every `herdr-app` Space on a ready machine that should be renamed to its owning
+ * Stream's saved title (`herdr.naming.workspace` / `docs/name-ownership.md`).
+ * Syncs all single-Stream Spaces (plus explicitly bound Streams-created Spaces when empty),
+ * and never renames multi-Stream Spaces.
+ */
+export function resolveSpaceRenameTargets({
+  spaces = [],
+  panes = [],
+  terminalList = [],
+  runningByTerm,
+  sessions,
+  streams,
+  spaceBindings = null,
+  workspaceNaming = true,
+  isMachineReady = () => true,
+} = {}) {
+  if (!workspaceNaming) return [];
+  const termByAddr = new Map();
+  for (const term of terminalList ?? []) {
+    const parsed = parseTerminalAddress(term);
+    if (parsed) termByAddr.set(parsed.address, term);
+  }
+  const panesByTab = new Map();
+  for (const pane of panes ?? []) {
+    if (!pane?.tab) continue;
+    const list = panesByTab.get(pane.tab) ?? [];
+    list.push(pane);
+    panesByTab.set(pane.tab, list);
+  }
+  const bindingFor = (spaceId) => {
+    if (!spaceBindings || !spaceId) return null;
+    if (spaceBindings instanceof Map) return spaceBindings.get(spaceId) ?? null;
+    return typeof spaceBindings[spaceId] === "string" ? spaceBindings[spaceId] : null;
+  };
+
+  const targets = [];
+  for (const space of spaces ?? []) {
+    if (!space?.id || !isMachineReady(space.machine ?? null)) continue;
+    const spaceStreams = new Set();
+    for (const tab of space.tabs ?? []) {
+      const tabId = typeof tab === "string" ? tab : tab?.id;
+      if (!tabId) continue;
+      for (const pane of panesByTab.get(tabId) ?? []) {
+        const addr = parseTerminalAddress(pane.terminal ?? pane.content?.terminal)?.address;
+        if (!addr || !runningByTerm?.has?.(addr)) continue;
+        const sk = runningByTerm.get(addr);
+        const stKey =
+          (sk ? sessions?.get?.(sk)?.stream : null) ??
+          termByAddr.get(addr)?.labels?.[LABEL_STREAM]?.trim() ??
+          null;
+        if (stKey) spaceStreams.add(stKey);
+      }
+    }
+    let owningStreamKey = null;
+    if (spaceStreams.size > 1) {
+      continue;
+    } else if (spaceStreams.size === 1) {
+      owningStreamKey = spaceStreams.values().next().value ?? null;
+    } else {
+      owningStreamKey = bindingFor(space.id);
+    }
+    if (!owningStreamKey) continue;
+    const desired = streams?.get?.(owningStreamKey)?.title?.trim() ?? "";
+    if (desired && space.name !== desired) {
+      targets.push({
+        spaceId: space.id,
+        currentName: space.name ?? "",
+        desiredName: desired,
+      });
+    }
+  }
+  return targets;
 }
 
 function formatHostPath(url) {
@@ -1437,6 +1820,13 @@ export function extractCliError(out, fallback) {
         kind: parsed.error.kind ?? "error",
         message: parsed.error.message,
         hint: typeof parsed.error.hint === "string" ? parsed.error.hint : null,
+      };
+    }
+    if (typeof parsed?.error === "string" && parsed.error.trim().length > 0) {
+      return {
+        kind: "error",
+        message: parsed.error.trim(),
+        hint: null,
       };
     }
   }

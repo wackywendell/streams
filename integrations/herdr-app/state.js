@@ -22,6 +22,8 @@ import {
   OPENABLE_HARNESSES,
   runningSessionTerminals,
   findSpaceForStream,
+  findTargetSpaceForStream,
+  findActiveOrLaunchingSessionTarget,
   indexLive,
   findLivePaneForStream,
   findLivePaneForSession,
@@ -40,11 +42,14 @@ export * from "./projections.js";
 
 /**
  * Stateful coordinator that reads format-6 records through the public `streams` CLI,
- * reconciles `streams.stream` labels via `hc`, opens Streams via `hc run ... streams session resume`,
- * and opens references via `openUrl` / `session document read|view` / `artifact read|view`.
+ * reconciles `streams.stream` labels via `hc`, opens Streams via `herdr-app do space.new|tab.new`
+ * running `streams session resume`, and opens references via `openUrl` / `session document read|view`
+ * / `artifact read|view`.
  */
 const VALID_PREFERRED_VIEWS = new Set(["session", "stream", "all"]);
 const VALID_HOST_SCOPES = new Set(["local", "all"]);
+const SPACE_BINDING_GRACE_MS = 5_000;
+const LAUNCH_TRACK_GRACE_MS = 15_000;
 
 function resolveOpenReferencePaneId(entry, livePanes) {
   if (!entry || !Array.isArray(livePanes)) return null;
@@ -73,9 +78,12 @@ export class StreamsCoordinator {
     onPreferenceChange = null,
     initialPreferredView = "session",
     initialHostScope = "local",
+    initialSpaceBindings = null,
+    onSpaceBindingsChange = null,
     homeDir = null,
     streamsBin = "streams",
     hcBin = "hc",
+    herdrAppBin = "herdr-app",
     staleFallbackMs = STALE_FALLBACK_MS,
     newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
   } = {}) {
@@ -84,23 +92,42 @@ export class StreamsCoordinator {
     this.publishShared = publishShared;
     this.notifyToast = notifyToast;
     this.onPreferenceChange = onPreferenceChange;
+    this.onSpaceBindingsChange = onSpaceBindingsChange;
     this.homeDir = homeDir;
     this.streamsBin = streamsBin;
     this.hcBin = hcBin;
+    this.herdrAppBin = herdrAppBin;
     this.staleFallbackMs = staleFallbackMs;
     this.newId = newId;
 
     this.configLoaded = false;
     this.configPromise = null;
     this.tabNaming = true;
+    this.workspaceNaming = true;
     this.herdrConfig = {
       tab_naming: true,
+      workspace_naming: true,
       viewer_mode: "editor",
       viewer_placement: "pane-right",
     };
 
     this.openReferences = new Map();
     this._viewerTokenSeq = 0;
+
+    this.spaceBindings = new Map(); // desktopSpaceId -> streamKey (Spaces created by Streams)
+    this._spaceBindingCreatedAt = new Map(); // desktopSpaceId -> { machine, at }
+    if (initialSpaceBindings && typeof initialSpaceBindings === "object") {
+      const entries =
+        initialSpaceBindings instanceof Map
+          ? initialSpaceBindings.entries()
+          : Object.entries(initialSpaceBindings);
+      for (const [spaceId, streamKey] of entries) {
+        if (typeof spaceId === "string" && spaceId && typeof streamKey === "string" && streamKey) {
+          this.spaceBindings.set(spaceId, streamKey);
+        }
+      }
+    }
+    this.launchingSessions = new Map(); // sessionKey -> { terminal, pane, space, tab, machine, at, seenInTerminals }
 
     this.readGeneration = 0;
     this._globalEpoch = 0;
@@ -410,12 +437,94 @@ export class StreamsCoordinator {
     return { ok: true, stream };
   }
 
+  _persistSpaceBindings() {
+    if (!this.onSpaceBindingsChange) return;
+    const obj = {};
+    for (const [spaceId, streamKey] of this.spaceBindings) {
+      obj[spaceId] = streamKey;
+    }
+    try {
+      this.onSpaceBindingsChange(obj);
+    } catch {
+      // Non-fatal in check/test mode
+    }
+  }
+
+  bindSpaceToStream(spaceId, streamKey, machine = null, now = Date.now()) {
+    if (!spaceId || !streamKey) return;
+    const prev = this.spaceBindings.get(spaceId);
+    this.spaceBindings.set(spaceId, streamKey);
+    this._spaceBindingCreatedAt.set(spaceId, { machine: machine ?? null, at: now });
+    if (prev !== streamKey) {
+      this._persistSpaceBindings();
+    }
+  }
+
+  _reconcileSpaceBindings(spaces, now = Date.now()) {
+    if (!Array.isArray(spaces) || spaces.length === 0 || this.spaceBindings.size === 0) return;
+    const liveIds = new Set(spaces.map((s) => s?.id).filter(Boolean));
+    let changed = false;
+    for (const spaceId of [...this.spaceBindings.keys()]) {
+      if (liveIds.has(spaceId)) {
+        this._spaceBindingCreatedAt.delete(spaceId);
+        continue;
+      }
+      const created = this._spaceBindingCreatedAt.get(spaceId);
+      if (created && now - created.at < SPACE_BINDING_GRACE_MS) continue;
+      this.spaceBindings.delete(spaceId);
+      this._spaceBindingCreatedAt.delete(spaceId);
+      changed = true;
+    }
+    if (changed) {
+      this._persistSpaceBindings();
+    }
+  }
+
+  _reconcileLaunchingSessions(live, now = Date.now()) {
+    if (this.launchingSessions.size === 0) return;
+    const termByAddr = live?.termByAddr ?? null;
+    const paneByTerm = live?.paneByTerm ?? null;
+    for (const [sessionKey, entry] of [...this.launchingSessions.entries()]) {
+      if (live?.liveSessionKeys?.has?.(sessionKey)) {
+        this.launchingSessions.delete(sessionKey);
+        continue;
+      }
+      const addr = entry?.terminal ?? null;
+      const term = addr && termByAddr ? termByAddr.get(addr) : null;
+      if (term) {
+        entry.seenInTerminals = true;
+        const pane = paneByTerm?.get?.(addr) ?? null;
+        if (pane?.pane) entry.pane = pane.pane;
+        if (pane?.tab) entry.tab = pane.tab;
+        const label = term.labels?.[LABEL_SESSION];
+        const relabeledAway =
+          term.labels &&
+          Object.hasOwn(term.labels, LABEL_SESSION) &&
+          (typeof label !== "string" || label.trim() !== sessionKey);
+        const exitedOrShell =
+          (term.state && term.state !== "live") ||
+          pane?.program?.shell === true ||
+          term?.program?.shell === true;
+        if (exitedOrShell || relabeledAway) {
+          this.launchingSessions.delete(sessionKey);
+        }
+        continue;
+      }
+      if (entry.seenInTerminals || now - (entry.at ?? 0) > LAUNCH_TRACK_GRACE_MS) {
+        this.launchingSessions.delete(sessionKey);
+      }
+    }
+  }
+
   /**
    * Synchronously reconcile active machine, detached previews, and Space stream memory against
    * the current live snapshot BEFORE resolving the sidebar view (zero 1-frame stale flashes).
    */
   syncContext(live) {
     if (!live) return;
+    const now = Date.now();
+    this._reconcileSpaceBindings(live.spaces, now);
+    this._reconcileLaunchingSessions(live, now);
     this.activeMachine = live.activeSpace?.machine ?? null;
     const spaceTabKey = `${live.activeSpace?.id ?? ""}:${live.activeTabId ?? ""}`;
     if (this.lastSpaceTabKey !== null && spaceTabKey !== this.lastSpaceTabKey) {
@@ -743,14 +852,17 @@ export class StreamsCoordinator {
           const parsed = parseJsonSafe(out.stdout);
           const herdr = parsed?.herdr ?? parsed ?? {};
           const tabNaming = herdr?.naming?.tab ?? herdr?.tab_naming ?? true;
+          const workspaceNaming = herdr?.naming?.workspace ?? herdr?.workspace_naming ?? true;
           const viewerMode = herdr?.viewer?.mode ?? herdr?.viewer_mode ?? "editor";
           const viewerPlacement = herdr?.viewer?.placement ?? herdr?.viewer_placement ?? "pane-right";
           this.herdrConfig = {
             tab_naming: Boolean(tabNaming),
+            workspace_naming: Boolean(workspaceNaming),
             viewer_mode: viewerMode,
             viewer_placement: viewerPlacement,
           };
           this.tabNaming = this.herdrConfig.tab_naming;
+          this.workspaceNaming = this.herdrConfig.workspace_naming;
         }
       } catch {
         // Keep defaults if config read fails
@@ -1585,6 +1697,8 @@ export class StreamsCoordinator {
   }
 
   _buildObservation({
+    allSpaces = null,
+    spaces = [],
     activeSpace,
     activeTabId = null,
     visibleTerminals = [],
@@ -1597,7 +1711,17 @@ export class StreamsCoordinator {
     const resolvedLive =
       live ??
       indexLive(
-        { activeSpace, activeTabId, visibleTerminals, focusedTerminal, terminalList, panes, agents },
+        {
+          allSpaces,
+          spaces,
+          activeSpace,
+          activeTabId,
+          visibleTerminals,
+          focusedTerminal,
+          terminalList,
+          panes,
+          agents,
+        },
         {
           sessions: this.sessions,
           staleSessionKeys: this.staleSessionKeys,
@@ -1654,6 +1778,8 @@ export class StreamsCoordinator {
    * observation key changed (or when `force` is true or the fallback timer elapsed).
    */
   observe({
+    allSpaces = null,
+    spaces = [],
     activeSpace,
     activeTabId = null,
     visibleTerminals = [],
@@ -1692,6 +1818,8 @@ export class StreamsCoordinator {
     }
 
     const { live, observation, key } = this._buildObservation({
+      allSpaces,
+      spaces,
       activeSpace,
       activeTabId,
       visibleTerminals,
@@ -2212,12 +2340,20 @@ export class StreamsCoordinator {
   }
 
   /**
+  /**
    * Open a Stream (or specific Session(s) of a Stream) by querying `session list --stream`,
-   * reusing already-running Sessions, finding the Stream's space from `streams.stream` labels,
-   * and spawning missing Sessions with `hc run [--on <machine>] ... streams session resume KEY`.
+   * reusing already-running or launching Sessions, resolving the Stream's Space, and creating
+   * missing Tabs/Spaces natively via `herdr-app do space.new|tab.new` running `streams session resume KEY`.
    */
   async openWork(
-    { stream, sessions = { kind: "all_eligible" }, terminalList = [], panes = [], agents = [] },
+    {
+      stream,
+      sessions = { kind: "all_eligible" },
+      spaces = [],
+      terminalList = [],
+      panes = [],
+      agents = [],
+    },
     { run, focusTerminal } = {}
   ) {
     if (!stream) return null;
@@ -2246,7 +2382,7 @@ export class StreamsCoordinator {
     this.notifyViews();
     try {
       return await this._openWorkInner(
-        { stream, sessions: effectiveSessions, terminalList, panes, agents },
+        { stream, sessions: effectiveSessions, spaces, terminalList, panes, agents, addedKeys },
         { run, focusTerminal }
       );
     } finally {
@@ -2256,7 +2392,15 @@ export class StreamsCoordinator {
   }
 
   async _openWorkInner(
-    { stream, sessions = { kind: "all_eligible" }, terminalList = [], panes = [], agents = [] },
+    {
+      stream,
+      sessions = { kind: "all_eligible" },
+      spaces = [],
+      terminalList = [],
+      panes = [],
+      agents = [],
+      addedKeys = [],
+    },
     { run, focusTerminal } = {}
   ) {
     await this.ensureConfig();
@@ -2269,6 +2413,14 @@ export class StreamsCoordinator {
     }
     const targetMachine = target.machine;
     const bin = this.streamsBinFor(targetMachine);
+
+    let streamTitle = this.streams.get(stream)?.title?.trim() ?? "";
+    if (!streamTitle) {
+      const streamRes = await this._fetchStream(stream, targetMachine);
+      if (streamRes.ok) {
+        streamTitle = streamRes.stream?.title?.trim() ?? "";
+      }
+    }
 
     const listArgs = [
       "session",
@@ -2311,21 +2463,48 @@ export class StreamsCoordinator {
       return { ok: false, error: msg, launched: [], reused: [], missingDirectory: [] };
     }
 
-    const running = runningSessionTerminals({ terminalList, panes, agents });
-    const termBySessionKey = new Map();
-    for (const [termAddr, sessionKey] of running) {
-      termBySessionKey.set(sessionKey, termAddr);
-    }
+    const ownedPendingSet = new Set(addedKeys);
+    let targetSpaceId = null;
+    let hasFocusedLead = false;
 
-    const existingSpace = findSpaceForStream(terminalList, stream, targetMachine);
-    const spaceKey = existingSpace ?? `streams-${this.newId()}`;
-    const desktopSpaceId = existingSpace ? qualifyForMachine(existingSpace, targetMachine) : null;
-    let selectedSpace = false;
-    const ensureSpaceSelected = () => {
-      if (desktopSpaceId && !selectedSpace) {
-        selectedSpace = true;
-        run?.("space.select", { id: desktopSpaceId });
+    const focusExistingTarget = (existing) => {
+      if (existing.pane) {
+        run?.("pane.focus", { pane: existing.pane });
+      } else if (existing.terminal) {
+        if (focusTerminal) {
+          focusTerminal(existing.terminal);
+        } else {
+          run?.("pane.focus", { terminal: existing.terminal });
+        }
       }
+    };
+
+    const resolveSpaceForSession = (sess) => {
+      if (targetSpaceId) return targetSpaceId;
+      const found = findTargetSpaceForStream({
+        streamKey: stream,
+        streamTitle,
+        sessionCwd: sess.directory?.path ?? null,
+        sessionRepoRoot: sess.directory?.repository?.root ?? null,
+        targetMachine,
+        spaces,
+        panes,
+        terminalList,
+        agents,
+        sessions: this.sessions,
+        spaceBindings: this.spaceBindings,
+      });
+      if (found) return found;
+      // Check freshly created Stream space bindings not yet reflected in `spaces()`.
+      const now = Date.now();
+      for (const [spaceId, boundStream] of this.spaceBindings) {
+        if (boundStream !== stream) continue;
+        const created = this._spaceBindingCreatedAt.get(spaceId);
+        if (created && created.machine === targetMachine && now - created.at < SPACE_BINDING_GRACE_MS) {
+          return spaceId;
+        }
+      }
+      return null;
     };
 
     const launched = [];
@@ -2334,49 +2513,75 @@ export class StreamsCoordinator {
 
     for (const sess of kept) {
       const sessLabel = sess.title || sess.key;
-      const runningTerm = termBySessionKey.get(sess.key);
-      if (runningTerm) {
-        ensureSpaceSelected();
-        reused.push({ session: sess.key, terminal: runningTerm });
-        if (focusTerminal) {
-          focusTerminal(runningTerm);
-        } else {
-          run?.("pane.focus", { terminal: runningTerm });
+      const resumeKey = `resume:${sess.key}`;
+      // Guard against single + bulk racing on the same Session key.
+      if (this.pending.has(resumeKey) && !ownedPendingSet.has(resumeKey)) {
+        continue;
+      }
+      if (!ownedPendingSet.has(resumeKey)) {
+        this.pending.set(resumeKey, true);
+        addedKeys.push(resumeKey);
+        ownedPendingSet.add(resumeKey);
+        this.notifyViews();
+      }
+
+      const existing = findActiveOrLaunchingSessionTarget({
+        sessionKey: sess.key,
+        targetMachine,
+        panes,
+        terminalList,
+        agents,
+        trackedLaunch: this.launchingSessions.get(sess.key) ?? null,
+      });
+      if (existing) {
+        reused.push({
+          session: sess.key,
+          terminal: existing.terminal,
+          ...(existing.pane ? { pane: existing.pane } : {}),
+        });
+        if (!hasFocusedLead) {
+          hasFocusedLead = true;
+          focusExistingTarget(existing);
         }
         continue;
       }
+
       const cwd = sess.directory?.path;
       if (typeof cwd !== "string" || cwd.length === 0) {
         missingDirectory.push(sess.key);
         continue;
       }
-      const tabKey = `streams-tab-${this.newId()}`;
-      const hcArgs = [
-        "run",
-        "--bg",
-        "--no-parent",
-        "--keep",
-        ...(targetMachine ? ["--on", targetMachine] : []),
-        "--cwd",
-        cwd,
-        "--label",
-        `${LABEL_STREAM}=${stream}`,
-        "--label",
-        `${LABEL_HERDR_SPACE}=${spaceKey}`,
-        "--label",
-        `${LABEL_HERDR_TAB}=${tabKey}`,
-        bin,
-        "session",
-        "resume",
-        sess.key,
-      ];
-      const runOut = await this.runExec(this.hcBin, hcArgs);
+
+      const resolvedSpace = resolveSpaceForSession(sess);
+      const shouldFocus = !hasFocusedLead;
+      const argv = [bin, "session", "resume", sess.key];
+      const cmd = resolvedSpace ? "tab.new" : "space.new";
+      const payload = resolvedSpace
+        ? {
+            space: resolvedSpace,
+            ...(this.tabNaming && sess.title ? { name: sess.title } : {}),
+            folder: cwd,
+            argv,
+            focus: shouldFocus,
+          }
+        : {
+            ...(this.workspaceNaming && streamTitle ? { name: streamTitle } : {}),
+            ...(this.tabNaming && sess.title ? { tab: sess.title } : {}),
+            folder: cwd,
+            argv,
+            machine: targetMachine ?? "",
+            focus: shouldFocus,
+          };
+
+      const runOut = await this.runExec(this.herdrAppBin, ["do", cmd, JSON.stringify(payload)]);
       if (runOut.code !== 0) {
         const parsedErr = extractCliError(runOut, `could not resume ${sessLabel}`);
         const maybeMissingCwd =
           !runOut.transportError &&
           (parsedErr.kind === "spawn_failed" ||
-            /no such file or directory|os error 2|does not exist/i.test(parsedErr.message));
+            /no such file or directory|os error 2|does not exist|not a directory|invalid folder|folder/i.test(
+              parsedErr.message
+            ));
         let dirMissing = false;
         if (maybeMissingCwd) {
           const dirCheck = await this.runExec("test", ["-d", cwd], { on: targetMachine });
@@ -2402,8 +2607,53 @@ export class StreamsCoordinator {
         this.reportActionError(`Could not resume "${sessLabel}"`, msg);
         return { ok: false, error: msg, launched, reused, missingDirectory };
       }
-      ensureSpaceSelected();
-      launched.push({ session: sess.key, space: spaceKey, tab: tabKey, cwd });
+
+      const created = parseJsonSafe(runOut.stdout) ?? {};
+      const createdSpace =
+        typeof created.space === "string" && created.space
+          ? qualifyForMachine(created.space, targetMachine)
+          : resolvedSpace;
+      const createdTab =
+        typeof created.tab === "string" && created.tab
+          ? qualifyForMachine(created.tab, targetMachine)
+          : null;
+      const createdPane =
+        typeof created.pane === "string" && created.pane
+          ? qualifyForMachine(created.pane, targetMachine)
+          : null;
+      const createdTerminal =
+        typeof created.terminal === "string" && created.terminal
+          ? qualifyForMachine(created.terminal, targetMachine)
+          : null;
+
+      if (!resolvedSpace && createdSpace) {
+        this.bindSpaceToStream(createdSpace, stream, targetMachine);
+      }
+      if (createdSpace) {
+        targetSpaceId = createdSpace;
+      }
+      if (createdTerminal || createdPane) {
+        this.launchingSessions.set(sess.key, {
+          terminal: createdTerminal,
+          pane: createdPane,
+          space: createdSpace,
+          tab: createdTab,
+          machine: targetMachine,
+          at: Date.now(),
+          seenInTerminals: false,
+        });
+      }
+      if (shouldFocus) {
+        hasFocusedLead = true;
+      }
+      launched.push({
+        session: sess.key,
+        space: createdSpace,
+        tab: createdTab,
+        pane: createdPane,
+        terminal: createdTerminal,
+        cwd,
+      });
     }
 
     if (missingDirectory.length > 0) {
@@ -2414,6 +2664,6 @@ export class StreamsCoordinator {
     }
     this.lastCompletedKey = null;
     this.notifyViews();
-    return { ok: true, space: spaceKey, launched, reused, missingDirectory };
+    return { ok: true, space: targetSpaceId, launched, reused, missingDirectory };
   }
 }

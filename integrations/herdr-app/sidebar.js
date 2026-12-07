@@ -224,6 +224,7 @@ export function renderSidebar(view, cx) {
         {
           stream: streamKey,
           sessions: { kind: "selected", session_ids: [sessionKey] },
+          spaces: snapNow.allSpaces,
           terminalList: snapNow.terminalList,
           panes: snapNow.panes,
           agents: snapNow.agents,
@@ -280,6 +281,7 @@ export function renderSidebar(view, cx) {
               {
                 stream: streamKey,
                 sessions: { kind: "only_active" },
+                spaces: snapNow.allSpaces,
                 terminalList: snapNow.terminalList,
                 panes: snapNow.panes,
                 agents: snapNow.agents,

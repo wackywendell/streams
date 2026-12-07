@@ -206,6 +206,109 @@ fn cuj1_list_filter_prefix_select_and_session_resume_runs_harness_in_directory()
 }
 
 #[test]
+fn session_resume_labels_hc_terminal_before_exec_and_tolerates_hc_failure() {
+    let f = Fixture::new();
+    let workdir = f.home().join("work-repo");
+    fs::create_dir_all(&workdir).unwrap();
+
+    let bin_dir = f.home().join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let hc_log = f.home().join("hc-label.txt");
+    let fake_hc = bin_dir.join("hc");
+    fs::write(
+        &fake_hc,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            hc_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let agy_log = f.home().join("agy-invocation.txt");
+    let fake_agy = bin_dir.join("agy");
+    fs::write(
+        &fake_agy,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            agy_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stream = f.ok_json(
+        &["stream", "create", "--title", "Meeting Transcripts"],
+        None,
+    );
+    let stream_key = stream["key"].as_str().unwrap();
+    let session = f.ok_json(
+        &[
+            "session",
+            "create",
+            "agy/3d469f23",
+            "--stream",
+            stream_key,
+            "--title",
+            "transcribed Zoom script",
+            "--directory",
+            workdir.to_str().unwrap(),
+        ],
+        None,
+    );
+    let session_key = session["key"].as_str().unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = f.command();
+    cmd.env("PATH", &path_env)
+        .env("HC_TERMINAL_ID", "t1xw")
+        .env("HC_BIN_PATH", &fake_hc);
+    let (code, _, stderr) = f.run_with(cmd, &["session", "resume", session_key], None);
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    let hc_lines: Vec<String> = fs::read_to_string(&hc_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        hc_lines,
+        vec![
+            "label".to_owned(),
+            "t1xw".to_owned(),
+            format!("streams.session={session_key}"),
+            format!("streams.stream={stream_key}"),
+        ]
+    );
+    let agy_lines: Vec<String> = fs::read_to_string(&agy_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        agy_lines,
+        vec!["--resume".to_owned(), "3d469f23".to_owned()]
+    );
+
+    // Best-effort: a failing hc binary must not block resuming the harness.
+    let failing_hc = bin_dir.join("hc-fail");
+    fs::write(&failing_hc, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&failing_hc, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(&agy_log).unwrap();
+    let mut cmd2 = f.command();
+    cmd2.env("PATH", &path_env)
+        .env("HC_TERMINAL_ID", "t1xw")
+        .env("HC_BIN_PATH", &failing_hc);
+    let (code2, _, stderr2) = f.run_with(cmd2, &["session", "resume", session_key], None);
+    assert_eq!(code2, 0, "stderr={stderr2}");
+    assert!(agy_log.exists());
+}
+
+#[test]
 fn cuj2_stream_edit_by_prefix_saves_both_fields_and_ambiguity_lists_candidates() {
     let f = Fixture::new();
     let s1 = f.ok_json(&["stream", "create", "--title", "Initial"], None);

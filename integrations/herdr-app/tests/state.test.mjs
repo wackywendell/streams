@@ -21,6 +21,11 @@ import {
   indexLive,
   resolveSidebarView,
   resolveTabRenameTarget,
+  resolveTabRenameTargets,
+  resolveSpaceRenameTargets,
+  isResumeArgvForSession,
+  findActiveOrLaunchingSessionTarget,
+  findTargetSpaceForStream,
   effectiveSessionStatus,
   buildReferenceItems,
   prepareNativeContent,
@@ -107,6 +112,7 @@ function makeStreamJson({
 
 function createFakeRunner(handlers = {}) {
   const calls = [];
+  let desktopSeq = 0;
   const exec = async (bin, args, opts = undefined) => {
     calls.push(opts?.on ? { bin, args, on: opts.on } : { bin, args });
     if (handlers.onExec) {
@@ -117,9 +123,35 @@ function createFakeRunner(handlers = {}) {
       if (handlers.hc) return handlers.hc(args, opts);
       return { code: 0, stdout: "", stderr: "" };
     }
+    if (bin === "herdr-app") {
+      if (handlers.herdrApp) return handlers.herdrApp(args, opts);
+      if (args[0] === "do" && (args[1] === "space.new" || args[1] === "tab.new")) {
+        const payload = args[2] ? JSON.parse(args[2]) : {};
+        desktopSeq += 1;
+        const machine =
+          args[1] === "space.new"
+            ? payload.machine || null
+            : typeof payload.space === "string" && payload.space.includes("/")
+              ? payload.space.split("/")[0]
+              : null;
+        const q = (id) => (machine ? `${machine}/${id}` : id);
+        const space = args[1] === "tab.new" && payload.space ? payload.space : q(`sp-new-${desktopSeq}`);
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            space,
+            tab: q(`tb-new-${desktopSeq}`),
+            pane: q(`p-new-${desktopSeq}`),
+            terminal: q(`t-new-${desktopSeq}`),
+          }),
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
     if (args[0] === "config" && args[1] === "get" && args[2] === "herdr") {
       const herdr = handlers.herdrConfig ?? {
-        naming: { tab: true },
+        naming: { tab: true, workspace: true },
         viewer: { mode: "editor", placement: "pane-right" },
       };
       return { code: 0, stdout: JSON.stringify({ herdr }), stderr: "" };
@@ -455,17 +487,25 @@ test("opening_reuses_a_running_session", async () => {
   const runningSess = makeSessionJson({
     id: "s-run",
     stream_id: "st1",
+    title: "Running Task",
     status: "active",
     directory: { path: "/work/a", repository: null },
   });
   const stoppedSess = makeSessionJson({
     id: "s-stop",
     stream_id: "st1",
+    title: "Stopped Task",
     status: "active",
     directory: { path: "/work/b", repository: null },
   });
+  const st = makeStreamJson({
+    id: "st1",
+    title: "Existing Effort",
+    sessions: [runningSess, stoppedSess],
+  });
   const runner = createFakeRunner({
     sessions: { [runningSess.key]: runningSess, [stoppedSess.key]: stoppedSess },
+    streams: { [st.key]: st },
   });
   let seq = 0;
   const coord = new StreamsCoordinator({ exec: runner.exec, newId: () => `id${++seq}` });
@@ -475,6 +515,7 @@ test("opening_reuses_a_running_session", async () => {
   const result = await coord.openWork(
     {
       stream: "h1/st1",
+      spaces: [{ id: "space-existing", name: "Existing Effort", machine: null, tabs: [{ id: "tb1" }] }],
       terminalList: [
         {
           address: "t-live",
@@ -486,7 +527,7 @@ test("opening_reuses_a_running_session", async () => {
           },
         },
       ],
-      panes: [{ pane: "p1", terminal: "t-live", program: { agent: "pi" } }],
+      panes: [{ pane: "p1", tab: "tb1", terminal: "t-live", program: { agent: "pi" } }],
       agents: [{ address: "t-live", agent: "pi" }],
     },
     {
@@ -497,41 +538,33 @@ test("opening_reuses_a_running_session", async () => {
 
   assert.equal(result.ok, true);
   assert.equal(result.space, "space-existing");
-  assert.deepEqual(windowCommands, [{ cmd: "space.select", args: { id: "space-existing" } }]);
-  assert.deepEqual(focusedTerminals, ["t-live"]);
+  // Lead session is already open -> focuses its pane directly; missing sibling opens via tab.new with focus:false.
+  assert.deepEqual(windowCommands, [{ cmd: "pane.focus", args: { pane: "p1" } }]);
   assert.equal(result.reused.length, 1);
   assert.equal(result.launched.length, 1);
   assert.equal(result.launched[0].session, stoppedSess.key);
 
-  const hcRuns = runner.calls.filter((c) => c.bin === "hc");
-  assert.equal(hcRuns.length, 1);
-  assert.deepEqual(hcRuns[0].args, [
-    "run",
-    "--bg",
-    "--no-parent",
-    "--keep",
-    "--cwd",
-    "/work/b",
-    "--label",
-    "streams.stream=h1/st1",
-    "--label",
-    "herdr.space=space-existing",
-    "--label",
-    "herdr.tab=streams-tab-id1",
-    "streams",
-    "session",
-    "resume",
-    stoppedSess.key,
-  ]);
+  const appRuns = runner.calls.filter((c) => c.bin === "herdr-app");
+  assert.equal(appRuns.length, 1);
+  assert.equal(appRuns[0].args[0], "do");
+  assert.equal(appRuns[0].args[1], "tab.new");
+  assert.deepEqual(JSON.parse(appRuns[0].args[2]), {
+    space: "space-existing",
+    name: "Stopped Task",
+    folder: "/work/b",
+    argv: ["streams", "session", "resume", stoppedSess.key],
+    focus: false,
+  });
 });
 
 test("opening_keeps_parked_sessions", async () => {
-  const active = makeSessionJson({ id: "s-act", stream_id: "st1", status: "active", directory: { path: "/work/a", repository: null } });
-  const parked = makeSessionJson({ id: "s-park", stream_id: "st1", status: "parked", directory: { path: "/work/b", repository: null } });
+  const active = makeSessionJson({ id: "s-act", stream_id: "st1", title: "Active One", status: "active", directory: { path: "/work/a", repository: null } });
+  const parked = makeSessionJson({ id: "s-park", stream_id: "st1", title: "Parked Two", status: "parked", directory: { path: "/work/b", repository: null } });
   const done = makeSessionJson({ id: "s-done", stream_id: "st1", status: "done", directory: { path: "/work/c", repository: null } });
   const closed = makeSessionJson({ id: "s-closed", stream_id: "st1", status: "closed", directory: { path: "/work/d", repository: null } });
   const claude = makeSessionJson({ id: "s-claude", harness: "claude", stream_id: "st1", status: "active", directory: { path: "/work/e", repository: null } });
   const noDir = makeSessionJson({ id: "s-nodir", stream_id: "st1", status: "parked", directory: null });
+  const st = makeStreamJson({ id: "st1", title: "Parked Stream", sessions: [active, parked, done, closed, claude, noDir] });
 
   const runner = createFakeRunner({
     sessions: {
@@ -542,6 +575,7 @@ test("opening_keeps_parked_sessions", async () => {
       [claude.key]: claude,
       [noDir.key]: noDir,
     },
+    streams: { [st.key]: st },
   });
   let seq = 0;
   const coord = new StreamsCoordinator({ exec: runner.exec, newId: () => `k${++seq}` });
@@ -549,11 +583,32 @@ test("opening_keeps_parked_sessions", async () => {
 
   const result = await coord.openWork({ stream: "h1/st1", terminalList: [], panes: [], agents: [] }, {});
   assert.equal(result.ok, true);
-  assert.equal(result.space, "streams-k1");
+  assert.equal(result.space, "sp-new-1");
   assert.deepEqual(
     result.launched.map((item) => item.session),
     [active.key, parked.key]
   );
+  // First session creates the named space focused; second appends a tab to that space with focus:false.
+  const appRuns = runner.calls.filter((c) => c.bin === "herdr-app");
+  assert.equal(appRuns.length, 2);
+  assert.equal(appRuns[0].args[1], "space.new");
+  assert.deepEqual(JSON.parse(appRuns[0].args[2]), {
+    name: "Parked Stream",
+    tab: "Active One",
+    folder: "/work/a",
+    argv: ["streams", "session", "resume", active.key],
+    machine: "",
+    focus: true,
+  });
+  assert.equal(appRuns[1].args[1], "tab.new");
+  assert.deepEqual(JSON.parse(appRuns[1].args[2]), {
+    space: "sp-new-1",
+    name: "Parked Two",
+    folder: "/work/b",
+    argv: ["streams", "session", "resume", parked.key],
+    focus: false,
+  });
+  assert.equal(coord.spaceBindings.get("sp-new-1"), "h1/st1");
   assert.deepEqual(result.missingDirectory, [noDir.key]);
   assert.match(coord.actionError?.message ?? "", /s-nodir/);
 });
@@ -1426,17 +1481,13 @@ test("actionError parses hc stderr JSON, formats friendly missing-folder message
   const coord = new StreamsCoordinator({
     homeDir: "/Users/alice",
     exec: async (cmd, args) => {
-      if (cmd === "hc" && args[0] === "run") {
+      if (cmd === "herdr-app" && args[0] === "do") {
         return {
           code: 1,
-          stdout: "",
-          stderr: JSON.stringify({
-            error: {
-              kind: "spawn_failed",
-              message: 'cannot start "streams": No such file or directory (os error 2)',
-              hint: "check the program name and cwd",
-            },
+          stdout: JSON.stringify({
+            error: "folder does not exist: /Users/alice/.herdr/worktrees/streams/session-references",
           }),
+          stderr: "",
         };
       }
       if (cmd === "test" && args[0] === "-d") {
@@ -2083,7 +2134,7 @@ test("mutations route to owning remote machine, fail fast for unmapped/offline h
   assert.match(coord.actionError?.message ?? "", /remote unreachable/);
 });
 
-test("openWork routes remote resume via hc --on, qualifies space.select, and distinguishes remote test -d rejection from missing dir", async () => {
+test("openWork routes remote resume via herdr-app do space.new/tab.new and distinguishes remote test -d rejection from missing dir", async () => {
   const sRem = makeSessionJson({
     host: "h-rem",
     id: "s-rem",
@@ -2092,9 +2143,15 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
     status: "parked",
     directory: { path: "/home/bits/code/streams", repository: null },
   });
+  const stRem = makeStreamJson({
+    host: "h-rem",
+    id: "st-rem",
+    title: "Remote Effort",
+    sessions: [sRem],
+  });
   const stKey = "h-rem/st-rem";
 
-  // Case 1: Successful remote resume into an existing remote space.
+  // Case 1: Successful remote resume into an existing remote space via tab.new.
   {
     const calls = [];
     const ran = [];
@@ -2103,8 +2160,23 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
         const on = opts?.on ?? null;
         calls.push({ bin, args, on });
         if (args[0] === "config") return { code: 0, stdout: JSON.stringify({ herdr: {} }), stderr: "" };
+        if (args[0] === "stream" && args[1] === "show") {
+          return { code: 0, stdout: JSON.stringify(stRem), stderr: "" };
+        }
         if (args[0] === "session" && args[1] === "list") {
           return { code: 0, stdout: JSON.stringify({ items: [sRem] }), stderr: "" };
+        }
+        if (bin === "herdr-app" && args[0] === "do") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              space: "retriever/sp-rem-1",
+              tab: "retriever/tb-rem-2",
+              pane: "retriever/p-rem-2",
+              terminal: "retriever/t8b",
+            }),
+            stderr: "",
+          };
         }
         return { code: 0, stdout: "", stderr: "" };
       },
@@ -2117,6 +2189,7 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
     const res = await coord.openWork(
       {
         stream: stKey,
+        spaces: [{ id: "retriever/sp-rem-1", name: "Remote Effort", machine: "retriever", tabs: [{ id: "retriever/tb-rem-1" }] }],
         terminalList: [
           {
             address: "retriever/t8a",
@@ -2125,6 +2198,7 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
             labels: { [LABEL_STREAM]: stKey, [LABEL_HERDR_SPACE]: "sp-rem-1" },
           },
         ],
+        panes: [{ pane: "retriever/p-rem-1", tab: "retriever/tb-rem-1", terminal: "retriever/t8a" }],
       },
       { run: (cmd, arg) => ran.push({ cmd, arg }) }
     );
@@ -2134,15 +2208,18 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
     assert.equal(listCall?.on, "retriever");
     assert.equal(listCall?.bin, "streams");
 
-    const hcCall = calls.find((c) => c.bin === "hc");
-    assert.equal(hcCall?.on, null);
-    assert.ok(hcCall.args.includes("--keep"));
-    assert.ok(hcCall.args.includes("--on"));
-    assert.equal(hcCall.args[hcCall.args.indexOf("--on") + 1], "retriever");
-    assert.ok(hcCall.args.includes(`${LABEL_HERDR_SPACE}=sp-rem-1`));
-    assert.ok(hcCall.args.includes(`${LABEL_HERDR_TAB}=streams-tab-id1`));
-    assert.equal(hcCall.args.at(-4), "streams");
-    assert.deepEqual(ran, [{ cmd: "space.select", arg: { id: "retriever/sp-rem-1" } }]);
+    const appCall = calls.find((c) => c.bin === "herdr-app");
+    assert.equal(appCall?.on, null);
+    assert.equal(appCall?.args[0], "do");
+    assert.equal(appCall?.args[1], "tab.new");
+    assert.deepEqual(JSON.parse(appCall.args[2]), {
+      space: "retriever/sp-rem-1",
+      name: "Remote Task",
+      folder: "/home/bits/code/streams",
+      argv: ["streams", "session", "resume", sRem.key],
+      focus: true,
+    });
+    assert.deepEqual(ran, []);
   }
 
   // Case 2: Launch fails + remote `test -d` rejects (transport failure) -> must NOT claim folder is missing!
@@ -2150,14 +2227,17 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
     const coord = new StreamsCoordinator({
       exec: async (bin, args, opts) => {
         if (args[0] === "config") return { code: 0, stdout: JSON.stringify({ herdr: {} }), stderr: "" };
+        if (args[0] === "stream" && args[1] === "show") {
+          return { code: 0, stdout: JSON.stringify(stRem), stderr: "" };
+        }
         if (args[0] === "session" && args[1] === "list") {
           return { code: 0, stdout: JSON.stringify({ items: [sRem] }), stderr: "" };
         }
-        if (bin === "hc") {
+        if (bin === "herdr-app") {
           return {
             code: 1,
-            stdout: "",
-            stderr: JSON.stringify({ error: { kind: "spawn_failed", message: "No such file or directory" } }),
+            stdout: JSON.stringify({ error: "No such file or directory" }),
+            stderr: "",
           };
         }
         if (bin === "test") {
@@ -2181,14 +2261,17 @@ test("openWork routes remote resume via hc --on, qualifies space.select, and dis
     const coord = new StreamsCoordinator({
       exec: async (bin, args, opts) => {
         if (args[0] === "config") return { code: 0, stdout: JSON.stringify({ herdr: {} }), stderr: "" };
+        if (args[0] === "stream" && args[1] === "show") {
+          return { code: 0, stdout: JSON.stringify(stRem), stderr: "" };
+        }
         if (args[0] === "session" && args[1] === "list") {
           return { code: 0, stdout: JSON.stringify({ items: [sRem] }), stderr: "" };
         }
-        if (bin === "hc") {
+        if (bin === "herdr-app") {
           return {
             code: 1,
-            stdout: "",
-            stderr: JSON.stringify({ error: { kind: "spawn_failed", message: "No such file or directory" } }),
+            stdout: JSON.stringify({ error: "folder does not exist" }),
+            stderr: "",
           };
         }
         if (bin === "test") {
@@ -4241,23 +4324,23 @@ test("agy (antigravity) terminals match h1/agy sessions, reject cross-harness st
   });
   assert.deepEqual([...running.entries()], [["t-agy", sAgy.key]]);
 
-  // openStream reuses running agy terminal and launches stopped parked agy session.
-  const hcCalls = [];
+  // openStream reuses running agy terminal and launches stopped parked agy session via herdr-app do.
+  const appCalls = [];
   const runner = createFakeRunner({
     sessions: { [sAgy.key]: sAgy, [sAgyParked.key]: sAgyParked },
     streams: { [st.key]: st },
   });
   const coord = new StreamsCoordinator({
     exec: async (bin, args, opts) => {
-      if (bin === "hc") {
-        hcCalls.push(args);
-        return { code: 0, stdout: "", stderr: "" };
+      if (bin === "herdr-app") {
+        appCalls.push(args);
       }
       return runner.exec(bin, args, opts);
     },
   });
   const res = await coord.openWork({
     stream: st.key,
+    spaces: [{ id: "sp-agy", name: st.title.text, machine: null, tabs: [{ id: "tab1" }] }],
     terminalList: [
       { address: "t-agy", state: "live", labels: { [LABEL_SESSION]: sAgy.key, [LABEL_STREAM]: st.key } },
     ],
@@ -4265,10 +4348,12 @@ test("agy (antigravity) terminals match h1/agy sessions, reject cross-harness st
     agents: [{ address: "t-agy", app: "antigravity" }],
   });
   assert.equal(res.ok, true);
-  assert.deepEqual(res.reused, [{ session: sAgy.key, terminal: "t-agy" }]);
+  assert.deepEqual(res.reused, [{ session: sAgy.key, terminal: "t-agy", pane: "p1" }]);
   assert.equal(res.launched.length, 1);
   assert.equal(res.launched[0].session, sAgyParked.key);
-  assert.equal(hcCalls.some((a) => a.includes("resume") && a.includes(sAgyParked.key)), true);
+  assert.equal(appCalls.length, 1);
+  assert.equal(appCalls[0][1], "tab.new");
+  assert.deepEqual(JSON.parse(appCalls[0][2]).argv, ["streams", "session", "resume", sAgyParked.key]);
 });
 
 test("AgentInfo.since blends live recency into open Session ordering and cue metadata", () => {
@@ -4450,3 +4535,409 @@ test("openReference deduplicates open panes, refreshes native viewers in place, 
   assert.equal(third.focused, undefined);
   assert.equal(runs[4].cmd, "pane.split");
 });
+
+test("Resume acceptance: double-click with silent agy boot creates one foreground named Space/Tab and focuses on repeat", async () => {
+  const sAgy = makeSessionJson({
+    id: "3d469f23",
+    harness: "agy",
+    stream_id: "st-mt",
+    title: "transcribed Zoom script",
+    status: "done",
+    directory: { path: "/Users/alice/.dotfiles", repository: null },
+  });
+  const st = makeStreamJson({
+    id: "st-mt",
+    title: "Meeting Transcripts",
+    status: "done",
+    sessions: [sAgy],
+  });
+
+  const runner = createFakeRunner({
+    sessions: { [sAgy.key]: sAgy },
+    streams: { [st.key]: st },
+  });
+  const persistedBindings = [];
+  const coord = new StreamsCoordinator({
+    exec: runner.exec,
+    onSpaceBindingsChange: (obj) => persistedBindings.push(obj),
+  });
+  coord.recordHostMachine("h1", null);
+
+  const ran = [];
+  // Click 1: no pre-existing Space -> space.new with Stream title, Session title, focus:true.
+  const click1 = await coord.openWork(
+    {
+      stream: st.key,
+      sessions: { kind: "selected", session_ids: [sAgy.key] },
+      spaces: [],
+      terminalList: [],
+      panes: [],
+      agents: [],
+    },
+    { run: (cmd, args) => ran.push({ cmd, args }) }
+  );
+  assert.equal(click1.ok, true);
+  assert.equal(click1.launched.length, 1);
+  assert.equal(click1.space, "sp-new-1");
+  const appCalls1 = runner.calls.filter((c) => c.bin === "herdr-app");
+  assert.equal(appCalls1.length, 1);
+  assert.equal(appCalls1[0].args[1], "space.new");
+  assert.deepEqual(JSON.parse(appCalls1[0].args[2]), {
+    name: "Meeting Transcripts",
+    tab: "transcribed Zoom script",
+    folder: "/Users/alice/.dotfiles",
+    argv: ["streams", "session", "resume", sAgy.key],
+    machine: "",
+    focus: true,
+  });
+  assert.deepEqual(persistedBindings.at(-1), { "sp-new-1": st.key });
+
+  // Click 2a (immediate repeat before terminals() refreshes): focuses tracked pane, no second launch!
+  const click2a = await coord.openWork(
+    {
+      stream: st.key,
+      sessions: { kind: "selected", session_ids: [sAgy.key] },
+      spaces: [],
+      terminalList: [],
+      panes: [],
+      agents: [],
+    },
+    { run: (cmd, args) => ran.push({ cmd, args }) }
+  );
+  assert.equal(click2a.ok, true);
+  assert.equal(click2a.launched.length, 0);
+  assert.equal(click2a.reused.length, 1);
+  assert.deepEqual(ran.at(-1), { cmd: "pane.focus", args: { pane: "p-new-1" } });
+
+  // Click 2b (23s later, even after launchingSessions memory is cleared/reloaded, while agy still
+  // has ZERO streams.session label and ZERO OSC 7501 status): argv detection still dedupes!
+  coord.launchingSessions.clear();
+  const click2b = await coord.openWork(
+    {
+      stream: st.key,
+      sessions: { kind: "selected", session_ids: [sAgy.key] },
+      spaces: [{ id: "sp-new-1", name: "Meeting Transcripts", machine: null, tabs: [{ id: "tb-new-1" }] }],
+      terminalList: [
+        {
+          address: "t-new-1",
+          state: "live",
+          argv: ["streams", "session", "resume", sAgy.key],
+          labels: {},
+        },
+      ],
+      panes: [{ pane: "p-new-1", tab: "tb-new-1", terminal: "t-new-1" }],
+      agents: [],
+    },
+    { run: (cmd, args) => ran.push({ cmd, args }) }
+  );
+  assert.equal(click2b.ok, true);
+  assert.equal(click2b.launched.length, 0);
+  assert.equal(click2b.reused.length, 1);
+  assert.deepEqual(ran.at(-1), { cmd: "pane.focus", args: { pane: "p-new-1" } });
+  assert.equal(runner.calls.filter((c) => c.bin === "herdr-app").length, 1);
+});
+
+test("Resume litmus test: two Sessions from same Stream land in the same Space (new binding, existing single-Stream, or name+dir match)", async () => {
+  const s1 = makeSessionJson({
+    id: "s1",
+    stream_id: "st1",
+    title: "First Task",
+    status: "parked",
+    directory: { path: "/work/repo", repository: { root: "/work/repo" } },
+  });
+  const s2 = makeSessionJson({
+    id: "s2",
+    stream_id: "st1",
+    title: "Second Task",
+    status: "parked",
+    directory: { path: "/work/repo/sub", repository: { root: "/work/repo" } },
+  });
+  const st = makeStreamJson({ id: "st1", title: "Billing API", sessions: [s1, s2] });
+
+  // Case A: No existing Space -> s1 creates sp-new-1, s2 immediately opens in sp-new-1 via tab.new (even before spaces() updates).
+  {
+    const runner = createFakeRunner({
+      sessions: { [s1.key]: s1, [s2.key]: s2 },
+      streams: { [st.key]: st },
+    });
+    const coord = new StreamsCoordinator({ exec: runner.exec });
+    coord.recordHostMachine("h1", null);
+
+    const r1 = await coord.openWork({
+      stream: st.key,
+      sessions: { kind: "selected", session_ids: [s1.key] },
+    });
+    const r2 = await coord.openWork({
+      stream: st.key,
+      sessions: { kind: "selected", session_ids: [s2.key] },
+    });
+    assert.equal(r1.space, "sp-new-1");
+    assert.equal(r2.space, "sp-new-1");
+    const appCalls = runner.calls.filter((c) => c.bin === "herdr-app");
+    assert.equal(appCalls[0].args[1], "space.new");
+    assert.equal(appCalls[1].args[1], "tab.new");
+    assert.equal(JSON.parse(appCalls[1].args[2]).space, "sp-new-1");
+  }
+
+  // Case B: Name + directory/repo match finds an existing Space even with no live Stream labels.
+  {
+    const found = findTargetSpaceForStream({
+      streamKey: st.key,
+      streamTitle: "Billing API",
+      sessionCwd: "/work/repo/sub",
+      sessionRepoRoot: "/work/repo",
+      targetMachine: null,
+      spaces: [
+        { id: "sp-other", name: "worknotes", folder: "/work/notes", machine: null, tabs: [] },
+        { id: "sp-match", name: "billing api", folder: "/work/repo", machine: null, tabs: [] },
+      ],
+      panes: [],
+      terminalList: [],
+    });
+    assert.equal(found, "sp-match");
+  }
+
+  // Case C: Single-Stream Space beats multi-Stream Space when both have live terminals for the Stream.
+  {
+    const found = findTargetSpaceForStream({
+      streamKey: st.key,
+      streamTitle: "Billing API",
+      targetMachine: null,
+      spaces: [
+        { id: "sp-mixed", name: "worknotes", machine: null, tabs: [{ id: "tb-m1" }, { id: "tb-m2" }] },
+        { id: "sp-dedicated", name: "Billing API", machine: null, tabs: [{ id: "tb-d1" }] },
+      ],
+      panes: [
+        { pane: "pm1", tab: "tb-m1", terminal: "tm1", program: { key: "pi", agent: true } },
+        { pane: "pm2", tab: "tb-m2", terminal: "tm2", program: { key: "pi", agent: true } },
+        { pane: "pd1", tab: "tb-d1", terminal: "td1", program: { key: "pi", agent: true } },
+      ],
+      terminalList: [
+        { address: "tm1", state: "live", labels: { [LABEL_SESSION]: s1.key, [LABEL_STREAM]: st.key } },
+        { address: "tm2", state: "live", labels: { [LABEL_SESSION]: "h1/pi/other", [LABEL_STREAM]: "h1/st-other" } },
+        { address: "td1", state: "live", labels: { [LABEL_SESSION]: s2.key, [LABEL_STREAM]: st.key } },
+      ],
+    });
+    assert.equal(found, "sp-dedicated");
+  }
+});
+
+test("Resume dedupe: bulk + single race on same key, stale shell and switched conversation do not block Resume", async () => {
+  const s1 = makeSessionJson({ id: "s1", stream_id: "st1", title: "One", status: "active", directory: { path: "/w/1" } });
+  const s2 = makeSessionJson({ id: "s2", stream_id: "st1", title: "Two", status: "active", directory: { path: "/w/2" } });
+  const st = makeStreamJson({ id: "st1", title: "Race Stream", sessions: [s1, s2] });
+
+  // Bulk open pauses on s1's space.new while a single resume arrives for s1 -> no duplicate!
+  let releaseFirstLaunch;
+  const firstLaunchGate = new Promise((r) => {
+    releaseFirstLaunch = r;
+  });
+  let notifyFirstLaunchStarted;
+  const firstLaunchStarted = new Promise((r) => {
+    notifyFirstLaunchStarted = r;
+  });
+  let launchCount = 0;
+
+  const baseRunner = createFakeRunner({
+    sessions: { [s1.key]: s1, [s2.key]: s2 },
+    streams: { [st.key]: st },
+  });
+  const coord = new StreamsCoordinator({
+    exec: async (bin, args, opts) => {
+      if (bin === "herdr-app" && args[0] === "do") {
+        launchCount += 1;
+        if (launchCount === 1) {
+          notifyFirstLaunchStarted();
+          await firstLaunchGate;
+        }
+      }
+      return baseRunner.exec(bin, args, opts);
+    },
+  });
+  coord.recordHostMachine("h1", null);
+
+  const bulkPromise = coord.openWork({ stream: st.key, sessions: { kind: "only_active" } });
+  await firstLaunchStarted;
+  // Single resume for s1 while bulk is launching s1 -> rejected as duplicate via shared resume:<key> pending guard!
+  const singleRace = await coord.openWork({
+    stream: st.key,
+    sessions: { kind: "selected", session_ids: [s1.key] },
+  });
+  assert.equal(singleRace.ok, false);
+  assert.equal(singleRace.duplicate, true);
+  releaseFirstLaunch();
+  const bulkRes = await bulkPromise;
+  assert.equal(bulkRes.ok, true);
+  assert.equal(launchCount, 2);
+
+  // Stale shell (e.g. recovered kept zsh) must NOT block Resume.
+  assert.equal(
+    findActiveOrLaunchingSessionTarget({
+      sessionKey: s1.key,
+      terminalList: [
+        {
+          address: "t-shell",
+          state: "live",
+          argv: ["streams", "session", "resume", s1.key],
+          labels: { [LABEL_SESSION]: s1.key },
+          program: { key: "zsh", shell: true, agent: false },
+        },
+      ],
+      panes: [{ pane: "p-shell", tab: "tb1", terminal: "t-shell", program: { key: "zsh", shell: true } }],
+    }),
+    null
+  );
+
+  // Conversation switched away (streams.session cleared or changed) must NOT block Resume.
+  assert.equal(
+    findActiveOrLaunchingSessionTarget({
+      sessionKey: s1.key,
+      terminalList: [
+        {
+          address: "t-switched",
+          state: "live",
+          argv: ["streams", "session", "resume", s1.key],
+          labels: { [LABEL_SESSION]: "" },
+          program: { key: "pi", shell: false, agent: true },
+        },
+      ],
+      panes: [{ pane: "p-sw", tab: "tb1", terminal: "t-switched", program: { key: "pi", agent: true } }],
+    }),
+    null
+  );
+  assert.equal(isResumeArgvForSession(["/usr/local/bin/streams", "session", "resume", s1.key], s1.key), true);
+  assert.equal(isResumeArgvForSession(["zsh"], s1.key), false);
+});
+
+test("Space & Tab naming sync obeys docs/name-ownership.md (all single-Stream Spaces, skip multi-Stream, first-pane-only tabs, respect naming flags)", async () => {
+  const sQ4 = makeSessionJson({ id: "s-q4", stream_id: "st-q4", title: "Chief of Staff" });
+  const sTool = makeSessionJson({ id: "s-tool", stream_id: "st-tool", title: "Rex vs herdr-app" });
+  const sWide = makeSessionJson({ id: "s-wide", stream_id: "st-wide", title: "Retriever Plan" });
+  const sBound = makeSessionJson({ id: "s-bound", stream_id: "st-bound", title: "Zoom script" });
+
+  const sessions = new Map([
+    [sQ4.key, normalizeSession(sQ4)],
+    [sTool.key, normalizeSession(sTool)],
+    [sWide.key, normalizeSession(sWide)],
+    [sBound.key, normalizeSession(sBound)],
+  ]);
+  const streams = new Map([
+    ["h1/st-q4", normalizeStream(makeStreamJson({ id: "st-q4", title: "Q4 decisions" }))],
+    ["h1/st-tool", normalizeStream(makeStreamJson({ id: "st-tool", title: "Tooling" }))],
+    ["h1/st-wide", normalizeStream(makeStreamJson({ id: "st-wide", title: "Spanwide: Retriever" }))],
+    ["h1/st-bound", normalizeStream(makeStreamJson({ id: "st-bound", title: "Meeting Transcripts" }))],
+  ]);
+
+  const spaces = [
+    {
+      id: "sp-worknotes",
+      name: "worknotes",
+      machine: null,
+      tabs: [
+        { id: "tb-q4", name: "1" },
+        { id: "tb-tool", name: "Rex vs herdr-app" },
+      ],
+    },
+    {
+      id: "sp-wide",
+      name: "wide events",
+      machine: null,
+      tabs: [{ id: "tb-wide", name: "Old Split Tab" }],
+    },
+    {
+      id: "sp-bound",
+      name: ".dotfiles",
+      machine: null,
+      tabs: [{ id: "tb-bound", name: "1" }],
+    },
+  ];
+  const panes = [
+    { pane: "p-q4", tab: "tb-q4", terminal: "t-q4", program: { key: "pi", agent: true } },
+    { pane: "p-tool", tab: "tb-tool", terminal: "t-tool", program: { key: "pi", agent: true } },
+    // tb-wide has a shell as its FIRST layout pane and enrolled Pi as SECOND pane -> must NOT rename tb-wide!
+    { pane: "p-wide-sh", tab: "tb-wide", terminal: "t-wide-sh", program: { key: "zsh", shell: true } },
+    { pane: "p-wide-pi", tab: "tb-wide", terminal: "t-wide-pi", program: { key: "pi", agent: true } },
+    { pane: "p-bound", tab: "tb-bound", terminal: "t-bound" },
+  ];
+  const terminalList = [
+    { address: "t-q4", state: "live", labels: { [LABEL_SESSION]: sQ4.key, [LABEL_STREAM]: "h1/st-q4" } },
+    { address: "t-tool", state: "live", labels: { [LABEL_SESSION]: sTool.key, [LABEL_STREAM]: "h1/st-tool" } },
+    { address: "t-wide-sh", state: "live", labels: {} },
+    { address: "t-wide-pi", state: "live", labels: { [LABEL_SESSION]: sWide.key, [LABEL_STREAM]: "h1/st-wide" } },
+    { address: "t-bound", state: "live", labels: {} },
+  ];
+  const runningByTerm = runningSessionTerminals({ terminalList, panes });
+
+  // Tab naming: renames tb-q4 (first pane is enrolled Pi); skips tb-tool (already matches) and tb-wide (first pane is shell).
+  assert.deepEqual(
+    resolveTabRenameTargets({ spaces, panes, runningByTerm, sessions, tabNaming: true }),
+    [{ tabId: "tb-q4", currentName: "1", desiredName: "Chief of Staff" }]
+  );
+  assert.deepEqual(
+    resolveTabRenameTargets({ spaces, panes, runningByTerm, sessions, tabNaming: false }),
+    []
+  );
+  assert.equal(
+    resolveTabRenameTarget({
+      activeTab: { id: "tb-wide", name: "Old Split Tab" },
+      visibleTerminals: ["t-wide-sh", "t-wide-pi"],
+      runningByTerm,
+      sessions,
+      tabNaming: true,
+    }),
+    null
+  );
+
+  // Space naming: renames single-Stream sp-wide AND explicitly bound sp-bound, skips multi-Stream sp-worknotes.
+  const spaceBindings = new Map([["sp-bound", "h1/st-bound"]]);
+  assert.deepEqual(
+    resolveSpaceRenameTargets({
+      spaces,
+      panes,
+      terminalList,
+      runningByTerm,
+      sessions,
+      streams,
+      spaceBindings,
+      workspaceNaming: true,
+    }),
+    [
+      { spaceId: "sp-wide", currentName: "wide events", desiredName: "Spanwide: Retriever" },
+      { spaceId: "sp-bound", currentName: ".dotfiles", desiredName: "Meeting Transcripts" },
+    ]
+  );
+  assert.deepEqual(
+    resolveSpaceRenameTargets({
+      spaces,
+      panes,
+      terminalList,
+      runningByTerm,
+      sessions,
+      streams,
+      spaceBindings,
+      workspaceNaming: false,
+    }),
+    []
+  );
+
+  // Config flags disable creation-time space/tab naming cleanly.
+  const runnerNoName = createFakeRunner({
+    sessions: { [sBound.key]: sBound },
+    streams: { ["h1/st-bound"]: makeStreamJson({ id: "st-bound", title: "Meeting Transcripts", sessions: [sBound] }) },
+    herdrConfig: { naming: { tab: false, workspace: false }, viewer: { mode: "native", placement: "pane-right" } },
+  });
+  const coordNoName = new StreamsCoordinator({ exec: runnerNoName.exec });
+  coordNoName.recordHostMachine("h1", null);
+  await coordNoName.openWork({
+    stream: "h1/st-bound",
+    sessions: { kind: "selected", session_ids: [sBound.key] },
+  });
+  assert.equal(coordNoName.tabNaming, false);
+  assert.equal(coordNoName.workspaceNaming, false);
+  const createPayload = JSON.parse(
+    runnerNoName.calls.find((c) => c.bin === "herdr-app" && c.args[1] === "space.new").args[2]
+  );
+  assert.equal(Object.hasOwn(createPayload, "name"), false);
+  assert.equal(Object.hasOwn(createPayload, "tab"), false);
+});
+

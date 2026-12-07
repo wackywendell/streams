@@ -183,6 +183,7 @@ const {
   paneFrame,
   folder,
   collectSnapshot,
+  syncSpaceAndTabNames,
   resetRuntimeStateForTest,
 } = await import("../runtime.js");
 const { icon, statusStyle } = await import("../ui.js");
@@ -709,3 +710,68 @@ test("native viewer matches settings font_size, toggles Markdown Source/Preview 
   mockEnv.settings = { font_family: "JetBrains Mono", font_size: 14 };
   resetRuntimeStateForTest();
 });
+
+test("syncSpaceAndTabNames dispatches space.rename for single-Stream Spaces and tab.rename for first-pane tabs without spamming", () => {
+  resetRuntimeStateForTest();
+  coordinator.tabNaming = true;
+  coordinator.workspaceNaming = true;
+  coordinator.sessions.set("h1/pi/s1", {
+    key: "h1/pi/s1",
+    stream: "h1/st1",
+    title: "Session One",
+  });
+  coordinator.sessions.set("h1/pi/s2", {
+    key: "h1/pi/s2",
+    stream: "h1/st2",
+    title: "Session Two",
+  });
+  coordinator.streams.set("h1/st1", { key: "h1/st1", title: "Stream Alpha" });
+  coordinator.streams.set("h1/st2", { key: "h1/st2", title: "Stream Beta" });
+
+  mockEnv.runs = [];
+  mockEnv.spaces = [
+    { id: "sp-single", name: "old-folder", machine: null, active: true, tabs: [{ id: "tb1", name: "1", active: true }] },
+    {
+      id: "sp-mixed",
+      name: "worknotes",
+      machine: null,
+      active: false,
+      tabs: [
+        { id: "tb-m1", name: "1", active: true },
+        { id: "tb-m2", name: "2", active: false },
+      ],
+    },
+  ];
+  mockEnv.panes = [
+    { pane: "p1", tab: "tb1", terminal: "t1", program: { key: "pi", agent: true } },
+    { pane: "pm1", tab: "tb-m1", terminal: "tm1", program: { key: "pi", agent: true } },
+    { pane: "pm2", tab: "tb-m2", terminal: "tm2", program: { key: "pi", agent: true } },
+  ];
+  mockEnv.terminals = [
+    { address: "t1", state: "live", labels: { [LABEL_SESSION]: "h1/pi/s1", [LABEL_STREAM]: "h1/st1" } },
+    { address: "tm1", state: "live", labels: { [LABEL_SESSION]: "h1/pi/s1", [LABEL_STREAM]: "h1/st1" } },
+    { address: "tm2", state: "live", labels: { [LABEL_SESSION]: "h1/pi/s2", [LABEL_STREAM]: "h1/st2" } },
+  ];
+  mockEnv.agents = [
+    { address: "t1", program: { key: "pi", agent: true } },
+    { address: "tm1", program: { key: "pi", agent: true } },
+    { address: "tm2", program: { key: "pi", agent: true } },
+  ];
+
+  const snap = collectSnapshot();
+  syncSpaceAndTabNames(snap);
+  assert.deepEqual(mockEnv.runs, [
+    { cmd: "tab.rename", args: { id: "tb1", name: "Session One" } },
+    { cmd: "tab.rename", args: { id: "tb-m1", name: "Session One" } },
+    { cmd: "tab.rename", args: { id: "tb-m2", name: "Session Two" } },
+    { cmd: "space.rename", args: { id: "sp-single", name: "Stream Alpha" } },
+  ]);
+
+  // Repeat call before herdr-app echoes the rename must not spam duplicate commands.
+  mockEnv.runs = [];
+  syncSpaceAndTabNames(snap);
+  assert.deepEqual(mockEnv.runs, []);
+
+  resetRuntimeStateForTest();
+});
+
