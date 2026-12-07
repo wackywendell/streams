@@ -1,32 +1,25 @@
-export RUSTUP_TOOLCHAIN := "1.95.0"
-
 default:
     @just --list
 
 # Build this checkout's Rust CLI
 build:
-    RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo build --locked --bin streams
+    cargo build --locked --bin streams
 
 # Check every Rust target with warnings denied
 check-clippy:
-    RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --locked --all-targets -- -D warnings
 
 # Check Rust formatting without rewriting files
 check-fmt:
     cargo fmt --all -- --check
 
-# Focused lib/bin loop; does not replace contracts or acceptance
+# Focused lib/bin unit tests
 test-rust-unit:
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo test --locked --lib --bins -- --test-threads=4
+    cargo test --locked --lib --bins
 
-# Run Rust contracts in one harness; filter with cargo test --test contracts <module>
-test-rust-fast:
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo test --locked --lib --bins --test contracts -- --test-threads=4
-
-# Run all Rust record, file transport, native and documentation tests
+# Run all Rust unit, contract, and documentation tests
 test-rust:
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo test --locked --all-targets -- --test-threads=4
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo test --locked --doc
+    cargo test --locked
 
 # Run Pi checkpoint and frozen helper-request tests against this Rust build
 test-pi: build
@@ -68,8 +61,8 @@ test-herdr-app:
 test-agy:
     node --test integrations/agy-plugin/tests/transcript.test.mjs integrations/agy-plugin/tests/workflow.test.mjs integrations/agy-plugin/tests/hooks.test.mjs
 
-# Development gate: Rust contracts and Pi tests, not full acceptance
-test-fast: test-rust-fast test-pi
+# Development gate: Rust tests and Pi tests, not full acceptance
+test-fast: test-rust test-pi
 
 # Full Rust-only acceptance: contracts, file transport, Pi, Herdr boundaries and replay
 test: test-rust test-pi test-herdr test-herdr-app test-agy test-replay test-native-rust
@@ -79,7 +72,7 @@ install-cli:
     #!/usr/bin/env sh
     set -eu
     root="${STREAMS_INSTALL_ROOT:-$HOME/.local}"
-    RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo install --locked --path . --root "$root" --bin streams --force
+    cargo install --locked --path . --root "$root" --bin streams --force
 
 # Install the shared Streams agent skill into AGENTS_SKILLS_DIR (default ~/.agents/skills)
 install-skill:

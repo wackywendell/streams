@@ -15,7 +15,6 @@ permissions:
 
 env:
   MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
-  RUSTUP_TOOLCHAIN: "1.95.0"
 
 jobs:
   verify-tag:
@@ -51,9 +50,7 @@ jobs:
       - name: Add Rust target
         run: rustup target add "${{ matrix.target }}"
       - name: Build release binary
-        run: |
-          RUSTC="$(rustup which rustc)" RUSTDOC="$(rustup which rustdoc)" \
-            cargo build --release --locked --bin streams --target "${{ matrix.target }}"
+        run: cargo build --release --locked --bin streams --target "${{ matrix.target }}"
       - name: Smoke-test built binary
         run: |
           bin="target/${{ matrix.target }}/release/streams"

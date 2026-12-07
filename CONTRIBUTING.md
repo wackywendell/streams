@@ -15,11 +15,10 @@ Rust owns the CLI, format-6 catalog storage, edit engine, VCS inspection, and cl
 ## Test
 
 ```sh
-just test-fast         # Rust contracts and Pi boundary
+just test-fast         # Rust tests and Pi boundary
 just test              # full acceptance, including real Git
-just test-rust         # all Rust targets and doctests
-just test-rust-fast    # Rust library, binary and consolidated contracts
-just test-rust-unit    # focused library/binary loop; not full acceptance
+just test-rust         # all Rust unit, contract, and doc tests
+just test-rust-unit    # focused library/binary unit tests
 just test-pi           # Pi reporting, capture and helper-request tests
 just test-herdr        # Herdr document and artifact launcher tests
 just test-herdr-app    # herdr-app mod state, focus refresh and viewer tests
@@ -38,10 +37,10 @@ just check-fmt
 Target one Rust area with:
 
 ```sh
-mise exec -- sh -c 'GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo test --locked --test contracts record_updates'
+cargo test --locked --test contracts record_updates
 ```
 
-Tasks isolate fixture repositories from personal Git configuration, hooks, fsmonitor and signing. Node tests that invoke a real CLI use this checkout's Cargo target (`target/debug/streams`).
+Rust tests isolate fixture repositories from personal Git configuration, hooks, fsmonitor and signing automatically. Node tests that invoke a real CLI use this checkout's Cargo target (`target/debug/streams`).
 
 ## Try local changes without installing
 

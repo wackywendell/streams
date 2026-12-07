@@ -9,21 +9,20 @@ fix the cause or report it; a pass on rerun does not close it.
 
 | Changed boundary | Iteration check | Additional evidence |
 | --- | --- | --- |
-| Rust lib/bin logic or CLI grammar | `just test-rust-unit` | Relevant `contracts` modules; `just test-rust-fast` for the development gate |
+| Rust lib/bin logic or CLI grammar | `just test-rust-unit` | Relevant `contracts` modules; `just test-rust` for the full Rust suite |
 | Record saves and captured edits | Filter `operations` or `file_store::records` | `record_local`, `record_updates` and `application_records` contracts |
 | File transport | Filter `sync::records` | Real-Git CLI and Pi sync acceptance |
-| Native effects and cards | `just test-rust-fast` | `just test-native-rust`, scripted outside changes and PTY contracts |
+| Native effects and cards | `just test-rust` | `just test-native-rust`, scripted outside changes and PTY contracts |
 | Pi helpers and replay | `just test-pi` or `just test-replay` | Real Rust preview in isolated homes |
 | Herdr package support | `just test-herdr` | Real Rust native routing where relevant |
 
-Rust task commands set absolute `RUSTC` and `RUSTDOC`; use the same setup for
-focused Cargo commands:
+Target a focused Rust contract module directly with Cargo (`rust-toolchain.toml` pins the toolchain automatically):
 
 ```sh
-RUSTC=$(rustup which rustc) RUSTDOC=$(rustup which rustdoc) cargo test --locked --test contracts record_updates
+cargo test --locked --test contracts record_updates
 ```
 
-Keep fixture Git configuration isolated, as the tasks in `Justfile` do. Use a
+Rust tests isolate fixture repositories from personal Git configuration automatically. Use a
 workspace-local `CARGO_TARGET_DIR` consistently for builds and CLI tests.
 [Contributing](../CONTRIBUTING.md) lists setup and full gates:
 

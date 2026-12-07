@@ -8,6 +8,7 @@ use streams::sync::git_io::{Git, GitError};
 use tempfile::TempDir;
 
 fn fixture(timeout: f64) -> (TempDir, Git) {
+    streams::sync::git_io::isolate_config_for_tests();
     let root = tempfile::tempdir().unwrap();
     let git = Git::new(root.path(), timeout);
     (root, git)
@@ -89,6 +90,7 @@ fn reports_signal_without_inventing_exit_code() {
 
 #[test]
 fn rejects_empty_arguments_and_invalid_timeouts() {
+    streams::sync::git_io::isolate_config_for_tests();
     let root = tempfile::tempdir().unwrap();
     let git = Git::new(root.path(), 1.0);
     assert!(

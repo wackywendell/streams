@@ -7,8 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
+
+static ISOLATE_GIT_CONFIG: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// Isolate spawned `git` subprocesses from global/system Git configuration.
+/// Unit tests enable this automatically via `cfg!(test)`; integration tests call
+/// it so plain `cargo test` is unaffected by personal `~/.gitconfig` settings.
+#[doc(hidden)]
+pub fn isolate_config_for_tests() {
+    ISOLATE_GIT_CONFIG.store(true, Ordering::Relaxed);
+}
 
 use crate::process;
 
@@ -153,6 +166,11 @@ impl Git {
             {
                 cmd.env(k, v);
             }
+        }
+        if ISOLATE_GIT_CONFIG.load(Ordering::Relaxed) {
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+            cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1");
         }
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.env("GIT_LITERAL_PATHSPECS", "1");

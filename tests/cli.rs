@@ -649,19 +649,26 @@ fn stream_delete_only_removes_empty_local_streams() {
     assert_eq!(check["sessions"], 1);
 }
 
+fn git_init_bare(path: &Path) {
+    assert!(
+        Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "--quiet", "--bare"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[test]
 fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
     let shared = tempfile::tempdir().unwrap();
     let remote = shared.path().join("remote.git");
     fs::create_dir_all(&remote).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "--quiet", "--bare"])
-            .arg(&remote)
-            .status()
-            .unwrap()
-            .success()
-    );
+    git_init_bare(&remote);
     let remote_str = remote.to_str().unwrap();
 
     // Helper for uninitialized isolated host fixtures.
@@ -911,12 +918,7 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
 #[test]
 fn host_label_is_written_at_init_editable_and_shown_across_hosts() {
     let bare = tempfile::tempdir().unwrap();
-    let status = Command::new("git")
-        .args(["init", "--bare"])
-        .arg(bare.path())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    git_init_bare(bare.path());
     let remote = bare.path().to_str().unwrap();
 
     let make_host = || {

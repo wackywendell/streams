@@ -262,6 +262,7 @@ fn record_factory_rejects_missing_legacy_incomplete_and_foreign_producer_roots_w
 
 #[test]
 fn fresh_initialization_creates_the_saved_producer_and_selected_transport_without_domain_records() {
+    streams::sync::git_io::isolate_config_for_tests();
     for strategy in [
         streams::config::Strategy::None,
         streams::config::Strategy::Git,
