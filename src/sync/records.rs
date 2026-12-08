@@ -185,24 +185,27 @@ pub(crate) fn initialize(
     Ok(selection.to_transport_config())
 }
 
-/// Reconfigure an already-initialized catalog's sync transport.
-///
-/// Supports transitioning `none -> git` (preserving existing single-host records in
-/// the initial commit) and updating a `git` catalog's remote. Switching `git -> none`
-/// is intentionally unimplemented.
-pub(crate) fn configure(
-    root: &Path,
-    host: &str,
+/// Pure transition plan for `configure(...)`, independent of Git and filesystem state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigurePlan {
+    KeepNone,
+    InitGit {
+        remote: Option<String>,
+        branch: String,
+    },
+    UpdateGit {
+        remote: Option<String>,
+        branch: String,
+        remote_changed: bool,
+    },
+}
+
+fn plan_configure_transition(
+    existing: &TransportConfig,
     strategy: Strategy,
     remote: RemoteUpdate,
     branch: Option<&str>,
-) -> Result<TransportConfig, StorageError> {
-    let store = FileRecordStore::new(root, host)?;
-    ensure_directory(&root.join(".catalog-local"), false)?;
-    let _transport = crate::file_io::lock(&root.join(TRANSPORT_LOCK))?;
-    let _catalog = existing_write_lock(&root.join(".catalog.lock"))?;
-    store.verify_locked_format()?;
-    let existing = read_selection_locked(root, host)?.to_transport_config();
+) -> Result<ConfigurePlan, StorageError> {
     match (existing.strategy, strategy) {
         (Strategy::None, Strategy::None) => {
             if matches!(remote, RemoteUpdate::Set(_)) {
@@ -211,29 +214,25 @@ pub(crate) fn configure(
             if branch.is_some() {
                 return Err(invalid("local-only catalog cannot set a branch"));
             }
-            Ok(existing)
+            Ok(ConfigurePlan::KeepNone)
         }
         (Strategy::Git, Strategy::None) => {
             Err(invalid("switching from git to none is not implemented"))
         }
         (Strategy::None, Strategy::Git) => {
             let branch = branch.unwrap_or("main");
+            check_text(branch, "branch", false).map_err(invalid)?;
             let remote_url = match remote {
-                RemoteUpdate::Set(url) => Some(url),
+                RemoteUpdate::Set(url) => {
+                    check_remote(&url)?;
+                    Some(url)
+                }
                 RemoteUpdate::Keep | RemoteUpdate::Clear => None,
             };
-            ensure_own_records_locked(&store, host)?;
-            if root.join(".git").exists() {
-                return Err(invalid(
-                    "fresh record transport cannot adopt an existing Git repository",
-                ));
-            }
-            let git = Git::new(root, COMMAND_TIMEOUT_SECONDS);
-            let mode = RecordSync::init_git_repo(root, &git, remote_url, branch)?;
-            let selection = Selection { version: 2, mode };
-            write_json(&root.join(CONFIG), &selection)?;
-            clear_last_sync(root)?;
-            Ok(selection.to_transport_config())
+            Ok(ConfigurePlan::InitGit {
+                remote: remote_url,
+                branch: branch.to_owned(),
+            })
         }
         (Strategy::Git, Strategy::Git) => {
             let current_branch = existing
@@ -255,21 +254,61 @@ pub(crate) fn configure(
                     Some(url)
                 }
             };
-            let current = RecordSync::from_config(
-                root,
-                host,
-                existing.remote.clone(),
-                current_branch.to_owned(),
-            );
+            let remote_changed = next_remote != existing.remote;
+            Ok(ConfigurePlan::UpdateGit {
+                remote: next_remote,
+                branch: current_branch.to_owned(),
+                remote_changed,
+            })
+        }
+    }
+}
+
+/// Reconfigure an already-initialized catalog's sync transport.
+///
+/// Supports transitioning `none -> git` (preserving existing single-host records in
+/// the initial commit) and updating a `git` catalog's remote. Switching `git -> none`
+/// is intentionally unimplemented.
+pub(crate) fn configure(
+    root: &Path,
+    host: &str,
+    strategy: Strategy,
+    remote: RemoteUpdate,
+    branch: Option<&str>,
+) -> Result<TransportConfig, StorageError> {
+    let store = FileRecordStore::new(root, host)?;
+    ensure_directory(&root.join(".catalog-local"), false)?;
+    let _transport = crate::file_io::lock(&root.join(TRANSPORT_LOCK))?;
+    let _catalog = existing_write_lock(&root.join(".catalog.lock"))?;
+    store.verify_locked_format()?;
+    let existing = read_selection_locked(root, host)?.to_transport_config();
+    match plan_configure_transition(&existing, strategy, remote, branch)? {
+        ConfigurePlan::KeepNone => Ok(existing),
+        ConfigurePlan::InitGit { remote, branch } => {
+            ensure_own_records_locked(&store, host)?;
+            if root.join(".git").exists() {
+                return Err(invalid(
+                    "fresh record transport cannot adopt an existing Git repository",
+                ));
+            }
+            let git = Git::new(root, COMMAND_TIMEOUT_SECONDS);
+            let mode = RecordSync::init_git_repo(root, &git, remote, &branch)?;
+            let selection = Selection { version: 2, mode };
+            write_json(&root.join(CONFIG), &selection)?;
+            clear_last_sync(root)?;
+            Ok(selection.to_transport_config())
+        }
+        ConfigurePlan::UpdateGit {
+            remote,
+            branch,
+            remote_changed,
+        } => {
+            let current = RecordSync::from_config(root, host, existing.remote, branch.clone());
             // Verify repository health before modifying transport configuration.
             current.local_head(&current.git)?;
-            let remote_changed = next_remote != existing.remote;
             let selection = Selection {
                 version: 2,
-                mode: Mode::Git {
-                    remote: next_remote,
-                    branch: current_branch.to_owned(),
-                },
+                mode: Mode::Git { remote, branch },
             };
             write_json(&root.join(CONFIG), &selection)?;
             if remote_changed {
@@ -409,13 +448,7 @@ impl RecordSync {
         status: &mut LocalStatus,
     ) -> Result<String, StorageError> {
         let previous = Self::tree(git, local)?;
-        for path in changed(&previous, working) {
-            if catalog_path_host(&path)? != self.host {
-                return Err(invalid(
-                    "outgoing changes include another producer's partition",
-                ));
-            }
-        }
+        check_outgoing_host(&previous, working, &self.host)?;
         if &previous == working {
             return Ok(local.into());
         }
@@ -632,6 +665,24 @@ impl RecordSync {
             },
             None => self.git.clone(),
         };
+        let remote = self.remote.as_deref().map(|url| GitRemote {
+            git: &git,
+            url,
+            reference: format!("refs/heads/{}", self.branch),
+        });
+        self.sync_with_remote(
+            blocking,
+            &git,
+            remote.as_ref().map(|r| r as &dyn RemoteExchange),
+        )
+    }
+
+    fn sync_with_remote(
+        &self,
+        blocking: bool,
+        git: &Git,
+        remote: Option<&dyn RemoteExchange>,
+    ) -> Option<SyncResult> {
         let lock_path = self.root.join(TRANSPORT_LOCK);
         let _transport = if blocking {
             match crate::file_io::lock(&lock_path) {
@@ -656,66 +707,35 @@ impl RecordSync {
             }
         };
         let mut local_status = LocalStatus::Unchanged;
-        let mut failure = SharingStatus::Blocked;
-        let mut in_push = false;
+        let mut phase = SyncPhase::Local;
         let result = (|| -> Result<SharingStatus, StorageError> {
             let local = {
                 let _catalog = existing_write_lock(&self.root.join(".catalog.lock"))?;
-                let head = self.local_head(&git)?;
-                self.checkpoint(&git, &head, &self.working()?, &mut local_status)?
+                let head = self.local_head(git)?;
+                self.checkpoint(git, &head, &self.working()?, &mut local_status)?
             };
-            let Some(remote_url) = self.remote.as_deref() else {
+            let Some(remote_peer) = remote else {
                 return Ok(SharingStatus::LocalOnly);
             };
-            failure = SharingStatus::Failed;
-            let reference = format!("refs/heads/{}", self.branch);
-            let advertised = git
-                .text(
-                    &["ls-remote", "--exit-code", "--", remote_url, &reference],
-                    None,
-                    None,
-                    &[0, 2],
-                )
-                .map_err(git_error)?;
-            let remote = if advertised.is_empty() {
-                None
-            } else {
-                let fields: Vec<_> = advertised.split_whitespace().collect();
-                if fields.len() != 2 || fields[1] != reference {
-                    return Err(invalid("remote advertised an unexpected catalog reference"));
-                }
-                Some(if fields[0] == local {
-                    local.clone()
-                } else {
-                    let fetch = format!("+{reference}:refs/streams/incoming");
-                    git.run(
-                        &["fetch", "--quiet", "--no-tags", "--", remote_url, &fetch],
-                        None,
-                        None,
-                        &[0],
-                    )
-                    .map_err(git_error)?;
-                    git.text(&["rev-parse", "refs/streams/incoming"], None, None, &[0])
-                        .map_err(git_error)?
-                })
-            };
-            failure = SharingStatus::Blocked;
+            phase = SyncPhase::Observe;
+            let remote_tip = remote_peer.observe(&local)?;
+            phase = SyncPhase::Local;
             let next = {
                 let _catalog = existing_write_lock(&self.root.join(".catalog.lock"))?;
-                if self.local_head(&git)? != local {
+                if self.local_head(git)? != local {
                     return Err(invalid(
                         "catalog Git tip changed while sync awaited the remote",
                     ));
                 }
                 let working = self.working()?;
-                let local = self.checkpoint(&git, &local, &working, &mut local_status)?;
-                match &remote {
-                    Some(remote) if remote != &local => {
-                        let (next, tree) = self.combine(&git, &local, remote)?;
+                let local = self.checkpoint(git, &local, &working, &mut local_status)?;
+                match &remote_tip {
+                    Some(tip) if tip != &local => {
+                        let (next, tree) = self.combine(git, &local, tip)?;
                         if next != local {
                             local_status = LocalStatus::RepairRequired;
                             self.install(&working, &tree)?;
-                            self.advance(&git, &next, &local)?;
+                            self.advance(git, &next, &local)?;
                             local_status = LocalStatus::Committed;
                         }
                         next
@@ -723,52 +743,130 @@ impl RecordSync {
                     _ => local,
                 }
             };
-            if remote.as_ref() == Some(&next) {
+            if remote_tip.as_ref() == Some(&next) {
                 return Ok(SharingStatus::Confirmed);
             }
             // Publish this prepared commit, not changes saved while the network is pending.
-            // Clean non-zero rejections (such as non-fast-forward or auth failures) report
-            // `Failed`; only an exit-less failure (timeout or signal) during push is `Uncertain`.
-            failure = SharingStatus::Failed;
-            in_push = true;
-            git.run(
+            phase = SyncPhase::Publish;
+            remote_peer.publish(&next)?;
+            Ok(SharingStatus::Confirmed)
+        })();
+        let outcome = match result {
+            Ok(sharing) => SyncResult::new(sharing, local_status),
+            Err(error) => SyncResult::new(classify_sync_failure(phase, &error), local_status)
+                .with_detail(error.to_string()),
+        };
+        Some(finalize_sync_outcome(&self.root, outcome, now_ms()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPhase {
+    Local,
+    Observe,
+    Publish,
+}
+
+/// Classify a sync error by phase and exit evidence:
+/// - `Local` failures block before or after remote exchange (`Blocked`).
+/// - `Observe` failures (including pre-push timeouts) are definite `Failed`.
+/// - `Publish` failures are `Failed` on clean rejection and `Uncertain` when exit-less (timeout/signal).
+fn classify_sync_failure(phase: SyncPhase, error: &StorageError) -> SharingStatus {
+    match phase {
+        SyncPhase::Local => SharingStatus::Blocked,
+        SyncPhase::Observe => SharingStatus::Failed,
+        SyncPhase::Publish => {
+            if error.is_uncertain() {
+                SharingStatus::Uncertain
+            } else {
+                SharingStatus::Failed
+            }
+        }
+    }
+}
+
+/// Persist `last-sync.json` for a completed sync outcome. If persisting fails, preserve the
+/// already-determined `sharing` status (e.g. `Confirmed`) and mark `local` as `RepairRequired`.
+fn finalize_sync_outcome(root: &Path, mut outcome: SyncResult, at_ms: u64) -> SyncResult {
+    if let Err(error) = record_last_sync(root, &outcome, at_ms) {
+        outcome.local = LocalStatus::RepairRequired;
+        let note = format!("failed to record last sync state: {error}");
+        if outcome.detail.is_empty() {
+            outcome.detail = note;
+        } else {
+            outcome.detail.push_str("; ");
+            outcome.detail.push_str(&note);
+        }
+    }
+    outcome
+}
+
+/// Narrow remote wire boundary so sync coordination (locks, re-checkpointing, validation before
+/// install/advance, status persistence) can be tested directly without spawning remote Git repos.
+trait RemoteExchange {
+    fn observe(&self, local_oid: &str) -> Result<Option<String>, StorageError>;
+    fn publish(&self, prepared_oid: &str) -> Result<(), StorageError>;
+}
+
+struct GitRemote<'a> {
+    git: &'a Git,
+    url: &'a str,
+    reference: String,
+}
+
+impl RemoteExchange for GitRemote<'_> {
+    fn observe(&self, local_oid: &str) -> Result<Option<String>, StorageError> {
+        let advertised = self
+            .git
+            .text(
+                &["ls-remote", "--exit-code", "--", self.url, &self.reference],
+                None,
+                None,
+                &[0, 2],
+            )
+            .map_err(git_error)?;
+        if advertised.is_empty() {
+            return Ok(None);
+        }
+        let fields: Vec<_> = advertised.split_whitespace().collect();
+        if fields.len() != 2 || fields[1] != self.reference {
+            return Err(invalid("remote advertised an unexpected catalog reference"));
+        }
+        if fields[0] == local_oid {
+            return Ok(Some(local_oid.to_owned()));
+        }
+        let fetch = format!("+{}:refs/streams/incoming", self.reference);
+        self.git
+            .run(
+                &["fetch", "--quiet", "--no-tags", "--", self.url, &fetch],
+                None,
+                None,
+                &[0],
+            )
+            .map_err(git_error)?;
+        let tip = self
+            .git
+            .text(&["rev-parse", "refs/streams/incoming"], None, None, &[0])
+            .map_err(git_error)?;
+        Ok(Some(tip))
+    }
+
+    fn publish(&self, prepared_oid: &str) -> Result<(), StorageError> {
+        self.git
+            .run(
                 &[
                     "push",
                     "--quiet",
                     "--",
-                    remote_url,
-                    &format!("{next}:{reference}"),
+                    self.url,
+                    &format!("{prepared_oid}:{}", self.reference),
                 ],
                 None,
                 None,
                 &[0],
             )
             .map_err(git_error)?;
-            Ok(SharingStatus::Confirmed)
-        })();
-        let mut outcome = match result {
-            Ok(sharing) => SyncResult::new(sharing, local_status),
-            Err(error) => SyncResult::new(
-                if in_push && error.is_uncertain() {
-                    SharingStatus::Uncertain
-                } else {
-                    failure
-                },
-                local_status,
-            )
-            .with_detail(error.to_string()),
-        };
-        if let Err(error) = record_last_sync(&self.root, &outcome, now_ms()) {
-            outcome.local = LocalStatus::RepairRequired;
-            let note = format!("failed to record last sync state: {error}");
-            if outcome.detail.is_empty() {
-                outcome.detail = note;
-            } else {
-                outcome.detail.push_str("; ");
-                outcome.detail.push_str(&note);
-            }
-        }
-        Some(outcome)
+        Ok(())
     }
 }
 
@@ -865,6 +963,17 @@ pub(crate) fn is_auto_sync_due(
 ) -> Result<bool, StorageError> {
     Ok(auto_sync_status(root, interval_minutes, now_ms)?.due)
 }
+fn check_outgoing_host(previous: &Tree, working: &Tree, host: &str) -> Result<(), StorageError> {
+    for path in changed(previous, working) {
+        if catalog_path_host(&path)? != host {
+            return Err(invalid(
+                "outgoing changes include another producer's partition",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn changed(before: &Tree, after: &Tree) -> BTreeSet<PathBuf> {
     before
         .keys()
