@@ -1,4 +1,4 @@
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,7 +8,8 @@ export const checkoutRoot = resolve(packageRoot);
 function executable(path: string, selector: string): string {
   if (!isAbsolute(path)) throw Error(`${selector} must name an absolute executable path`);
   try {
-    const binary = realpathSync(path);
+    // Preserve symlink paths so argv[0]-dispatching shims (e.g. mise) keep their name.
+    const binary = resolve(path);
     if (!statSync(binary).isFile()) throw Error('not a regular file');
     accessSync(binary, constants.X_OK);
     return binary;

@@ -59,11 +59,23 @@ test('Cargo target requests resolve against package root, never the caller cwd o
   } finally { process.chdir(cwd); }
 });
 
-test('explicit executable overrides are canonical and take priority over Cargo selection', async t => {
-  const f = await fixture(t), binary = f.executable(join(f.root, 'installed streams'));
-  const alias = join(f.root, 'symlink');symlinkSync(binary, alias);
-  assert.equal(f.select({ STREAMS_BIN_PATH: alias, CARGO_TARGET_DIR: 'absent' }), binary);
+test('symlinked executables preserve their path so argv[0] shims dispatch correctly', async t => {
+  const f = await fixture(t), binary = f.executable(join(f.root, 'bin/mise'));
+  const shim = join(f.root, 'shims/streams');
+  mkdirSync(dirname(shim), { recursive: true });
+  symlinkSync(binary, shim);
+  assert.equal(f.select({ PATH: dirname(shim) }), shim);
+  assert.equal(f.select({ STREAMS_BIN_PATH: shim, CARGO_TARGET_DIR: 'absent' }), shim);
+});
 
+test('broken symlinks are skipped on PATH and rejected in STREAMS_BIN_PATH', async t => {
+  const f = await fixture(t);
+  const broken = join(f.root, 'broken/streams');
+  mkdirSync(dirname(broken), { recursive: true });
+  symlinkSync(join(f.root, 'missing-target'), broken);
+  const installed = f.executable(join(f.root, 'installed/streams'));
+  assert.equal(f.select({ PATH: [dirname(broken), dirname(installed)].join(delimiter) }), installed);
+  assert.throws(() => f.select({ STREAMS_BIN_PATH: broken, PATH: dirname(installed) }), /STREAMS_BIN_PATH/);
 });
 
 test('invalid explicit selectors fail without trying Cargo, .venv or PATH', async t => {
