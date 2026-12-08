@@ -8,7 +8,7 @@
  */
 
 export const REFERENCE_PROPOSAL_DESCRIPTIONS = {
-  key: "Exact HTTP(S) URL for pr/issue/link, or path relative to session.directory.path for document.",
+  key: "Exact HTTP(S) URL for link/pr/issue, #N (e.g. #65) for a GitHub pr or issue in session.directory.repository when no URL appeared, or path relative to session.directory.path for document.",
   name: "Short recognisable name for this reference.",
   purpose: "Why this reference matters to this Session's work.",
 };
@@ -109,7 +109,7 @@ export const sessionReferencesPrompt = `Review this Session's references indepen
 - Deliverable is produced or changed by this Session; Dependency is needed from elsewhere; Brief defines the requested outcome; Background supplies context.
 - Active means still needed or in use; Fulfilled means it served its purpose for this Session; Dropped means excluded.
 - Reuse an existing key when updating an already saved reference. Never restore Dropped references; leave dropped entries out of reference_proposals.
-- For pr, issue and link, key is the exact HTTP(S) URL. For document, key is the path relative to session.directory.path (or an absolute path inside session.directory.path). Do not propose files outside session.directory.path.
+- For link, key is the exact HTTP(S) URL. For pr and issue, key is the exact HTTP(S) URL when present, or #N (e.g. #65) when conversation evidence identifies a GitHub PR or issue in session.directory.repository (a github.com or *.github.com remote) by number without printing the URL; only use #N when it clearly belongs to this Session's repository and you are sure whether it is a pr or an issue. For document, key is the path relative to session.directory.path (or an absolute path inside session.directory.path). Do not propose files outside session.directory.path.
 - An attempted file operation alone is not proof a document exists. Omit uncertain resources. Return reference_proposals: [] when no reference changes are supported.`;
 
 export const streamGoalPrompt = `The Stream goal is the whole effort's enduring user purpose: who it helps and what they want to do, not the reporting Session's assignment, progress or implementation. The saved goal is the baseline. Keep a fitting goal unchanged when a Session starts, finishes or changes topic; a Session contribution is not evidence that the effort's purpose changed.

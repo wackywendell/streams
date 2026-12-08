@@ -270,6 +270,14 @@ export type EditResult = {
 export const isReferenceText = edits.isReferenceText as (value: unknown) => value is string;
 export const isPathKey = edits.isPathKey as (value: unknown) => value is string;
 export const referenceUrl = edits.referenceUrl as (value: string) => URL | undefined;
+export const githubRepoWebUrl = edits.githubRepoWebUrl as (
+  remoteUrl: string | null | undefined
+) => string | null;
+export const normalizeReferenceUrlKey = edits.normalizeReferenceUrlKey as (
+  repositoryUrl: string | null | undefined,
+  kind: ReferenceKind,
+  rawKey: string
+) => string | null;
 export const normalizeDocumentKey = edits.normalizeDocumentKey as (
   directoryPath: string | null | undefined,
   rawPath: string

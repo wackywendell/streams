@@ -48,6 +48,84 @@ export function referenceUrl(value) {
   }
 }
 
+const GITHUB_HOST_PREFIX = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+const GITHUB_SLUG = /^[A-Za-z0-9._-]+$/;
+const REPO_NUMBER_SHORTHAND = /^#([1-9][0-9]*)$/;
+
+function isGithubHost(host) {
+  const lower = host.toLowerCase();
+  if (lower === "github.com") return true;
+  if (!lower.endsWith(".github.com")) return false;
+  return GITHUB_HOST_PREFIX.test(lower.slice(0, -".github.com".length));
+}
+
+function parseGithubOwnerRepo(rawPath) {
+  const cleaned = rawPath.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  const parts = cleaned.split("/");
+  if (parts.length !== 2) return null;
+  const [owner, repo] = parts;
+  if (
+    !GITHUB_SLUG.test(owner) ||
+    !GITHUB_SLUG.test(repo) ||
+    owner === "." ||
+    owner === ".." ||
+    repo === "." ||
+    repo === ".."
+  ) {
+    return null;
+  }
+  return `https://github.com/${owner}/${repo}`;
+}
+
+/**
+ * Derive a canonical `https://github.com/<owner>/<repo>` web URL from a GitHub
+ * git remote URL (including `*.github.com` SSH host aliases such as `ddoghq.github.com`).
+ * Returns `null` for non-GitHub or unrecognized remotes.
+ */
+export function githubRepoWebUrl(remoteUrl) {
+  if (!isReferenceText(remoteUrl) || /[\p{White_Space}\p{Cc}\p{Cf}]/u.test(remoteUrl)) {
+    return null;
+  }
+  const trimmed = remoteUrl.trim();
+
+  if (!trimmed.includes("://")) {
+    const match = /^(?:[^@/:]+@)?([^@/:]+):(.+)$/.exec(trimmed);
+    if (!match) return null;
+    const [, host, path] = match;
+    if (!isGithubHost(host)) return null;
+    return parseGithubOwnerRepo(path);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (!["https:", "http:", "ssh:", "git:"].includes(parsed.protocol)) return null;
+  if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.port) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (!isGithubHost(parsed.hostname)) return null;
+  return parseGithubOwnerRepo(parsed.pathname);
+}
+
+/**
+ * Resolve a `#N` PR or issue shorthand against a GitHub `directory.repository.url`.
+ * Full HTTP(S) URLs pass through unchanged; unrecognized remotes or keys return `null`.
+ */
+export function normalizeReferenceUrlKey(repositoryUrl, kind, rawKey) {
+  if (!isReferenceText(rawKey)) return null;
+  const trimmed = rawKey.trim();
+  if (referenceUrl(trimmed)) return trimmed;
+  if (kind !== "pr" && kind !== "issue") return null;
+  const match = REPO_NUMBER_SHORTHAND.exec(trimmed);
+  if (!match) return null;
+  const repoWebUrl = githubRepoWebUrl(repositoryUrl);
+  if (!repoWebUrl) return null;
+  const segment = kind === "pr" ? "pull" : "issues";
+  return `${repoWebUrl}/${segment}/${match[1]}`;
+}
+
 /**
  * Turn a raw document path (relative or absolute) into a relative path key under `directoryPath`.
  * Refuses `..`, paths outside `directoryPath`, and invalid path keys.
@@ -231,9 +309,9 @@ export function buildSessionReportEdit(session, naming, rawChanges, rawProposals
         }
         normalizedKey = key;
       } else {
-        const trimmed = raw.key.trim();
-        if (!referenceUrl(trimmed)) continue;
-        normalizedKey = trimmed;
+        const key = normalizeReferenceUrlKey(session.directory?.repository?.url, kind, raw.key);
+        if (!key) continue;
+        normalizedKey = key;
       }
 
       if (seen.has(normalizedKey)) continue;

@@ -301,6 +301,25 @@ test("buildSessionReportEdit and buildStreamReportEdit protect manual fields and
   assert.equal(body.changes.references["https://example.com/pr/1"].status, "fulfilled");
   assert.equal(body.changes.references["https://example.com/pr/1"].manual, true);
 
+  const ghSession = {
+    ...session,
+    directory: { path: "/repo/work", repository: { url: "git@ddoghq.github.com:ddoghq/spanwide.git", branch: "main" } },
+    references: {},
+  };
+  const ghBody = buildSessionReportEdit(
+    ghSession,
+    { stream: "automatic", session: "automatic" },
+    {},
+    [
+      { kind: "pr", key: "#65", name: "PR 65", purpose: "Under review", role: "brief", status: "active" },
+      { kind: "issue", key: "#12", name: "Issue 12", purpose: "Linked bug", role: "background", status: "active" },
+    ]
+  );
+  assert.deepEqual(Object.keys(ghBody.changes.references).sort(), [
+    "https://github.com/ddoghq/spanwide/issues/12",
+    "https://github.com/ddoghq/spanwide/pull/65",
+  ]);
+
   const streamBody = buildStreamReportEdit(
     { title: { text: "Locked Stream", manual: true }, goal: { text: "Locked Goal", short: null, manual: true } },
     { stream: "automatic", session: "automatic" },

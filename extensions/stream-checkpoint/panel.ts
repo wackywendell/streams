@@ -22,7 +22,7 @@ import {
   type SessionWire,
   type StreamCli,
 } from "./streams.ts";
-import { normalizeDocumentKey, referenceUrl } from "./wire.ts";
+import { normalizeDocumentKey, normalizeReferenceUrlKey } from "./wire.ts";
 
 export type DiscussionState = {
   input: string;
@@ -226,9 +226,22 @@ async function editReferenceForm(
           continue;
         }
         finalKey = normalized;
-      } else if (!referenceUrl(finalKey)) {
-        ctx.ui.notify("Enter a valid http(s) URL without credentials.", "error");
-        continue;
+      } else {
+        const normalized = normalizeReferenceUrlKey(
+          session.directory?.repository?.url,
+          draft.kind,
+          finalKey
+        );
+        if (!normalized) {
+          ctx.ui.notify(
+            draft.kind === "pr" || draft.kind === "issue"
+              ? "Enter a valid http(s) URL without credentials, or #N for a GitHub repository."
+              : "Enter a valid http(s) URL without credentials.",
+            "error"
+          );
+          continue;
+        }
+        finalKey = normalized;
       }
       if (!draft.name.trim() || !draft.purpose.trim()) {
         ctx.ui.notify("Name and purpose are required.", "error");

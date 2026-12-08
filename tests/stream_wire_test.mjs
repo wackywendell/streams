@@ -13,7 +13,9 @@ const {
   isReferenceText,
   isSession,
   isStream,
+  githubRepoWebUrl,
   normalizeDocumentKey,
+  normalizeReferenceUrlKey,
   parseLocalContext,
   referenceUrl,
   sessionKeyOf,
@@ -130,6 +132,83 @@ test('normalizeDocumentKey converts paths inside session directory and rejects e
   assert.equal(normalizeDocumentKey('/repo/work', '/other/plan.md'), null);
   assert.equal(normalizeDocumentKey('/repo/work', ''), null);
   assert.equal(normalizeDocumentKey(undefined, 'docs/plan.md'), null);
+});
+
+test('githubRepoWebUrl maps GitHub and *.github.com remotes and rejects non-GitHub hosts', () => {
+  assert.equal(
+    githubRepoWebUrl('git@github.com:ddoghq/spanwide.git'),
+    'https://github.com/ddoghq/spanwide'
+  );
+  assert.equal(
+    githubRepoWebUrl('git@ddoghq.github.com:ddoghq/spanwide.git'),
+    'https://github.com/ddoghq/spanwide'
+  );
+  assert.equal(
+    githubRepoWebUrl('git@personal.github.com:wackywendell/streams.v2'),
+    'https://github.com/wackywendell/streams.v2'
+  );
+  assert.equal(
+    githubRepoWebUrl('ssh://git@ssh.github.com:443/ddoghq/spanwide.git'),
+    'https://github.com/ddoghq/spanwide'
+  );
+  assert.equal(
+    githubRepoWebUrl('https://github.com/ddoghq/spanwide.git'),
+    'https://github.com/ddoghq/spanwide'
+  );
+  assert.equal(
+    githubRepoWebUrl('https://token@github.com/ddoghq/spanwide/'),
+    'https://github.com/ddoghq/spanwide'
+  );
+  assert.equal(
+    githubRepoWebUrl('git://github.com/ddoghq/spanwide.git'),
+    'https://github.com/ddoghq/spanwide'
+  );
+
+  for (const invalid of [
+    null,
+    undefined,
+    '',
+    'git@gitlab.com:group/project.git',
+    'https://gitlab.example.com/org/repo.git',
+    'git@github.example.com:org/repo.git',
+    'https://evilgithub.com/org/repo',
+    'https://a.github.com.evil.com/org/repo',
+    'git@-bad.github.com:org/repo.git',
+    'https://github.com/only-owner',
+    'https://github.com/org/repo/pull/65',
+    'https://github.com/org/repo?tab=readme',
+    'https://github.com/org/.git',
+    'https://github.com/org/..git',
+  ]) {
+    assert.equal(githubRepoWebUrl(invalid), null, String(invalid));
+  }
+});
+
+test('normalizeReferenceUrlKey resolves #N for GitHub PRs and issues and passes full URLs through', () => {
+  const ghAlias = 'git@ddoghq.github.com:ddoghq/spanwide.git';
+  assert.equal(
+    normalizeReferenceUrlKey(ghAlias, 'pr', '#65'),
+    'https://github.com/ddoghq/spanwide/pull/65'
+  );
+  assert.equal(
+    normalizeReferenceUrlKey(ghAlias, 'issue', ' #123 '),
+    'https://github.com/ddoghq/spanwide/issues/123'
+  );
+  assert.equal(
+    normalizeReferenceUrlKey(ghAlias, 'pr', 'https://github.com/other/repo/pull/9'),
+    'https://github.com/other/repo/pull/9'
+  );
+  assert.equal(
+    normalizeReferenceUrlKey(null, 'link', 'https://example.test/doc'),
+    'https://example.test/doc'
+  );
+
+  assert.equal(normalizeReferenceUrlKey(ghAlias, 'link', '#65'), null);
+  assert.equal(normalizeReferenceUrlKey(ghAlias, 'pr', '#0'), null);
+  assert.equal(normalizeReferenceUrlKey(ghAlias, 'pr', '65'), null);
+  assert.equal(normalizeReferenceUrlKey(ghAlias, 'pr', 'ddoghq/spanwide#65'), null);
+  assert.equal(normalizeReferenceUrlKey('git@gitlab.com:g/p.git', 'pr', '#65'), null);
+  assert.equal(normalizeReferenceUrlKey(null, 'issue', '#65'), null);
 });
 
 test('isStream and isSession validate format-5 records', () => {

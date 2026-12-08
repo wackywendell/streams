@@ -20,6 +20,8 @@ export const {
   REFERENCE_STATUSES,
   isReferenceText,
   referenceUrl,
+  githubRepoWebUrl,
+  normalizeReferenceUrlKey,
   normalizeDocumentKey,
   canAutoEditStreamTitle,
   canAutoEditStreamGoal,

@@ -340,6 +340,130 @@ test('buildStreamReportEdit respects manual flags and naming.stream policy', () 
   );
 });
 
+test('buildSessionReportEdit resolves GitHub #N PR and issue shorthands and honors dropped/manual state', () => {
+  const session = makeSession({
+    directory: {
+      path: '/repo/work',
+      repository: { url: 'git@ddoghq.github.com:ddoghq/spanwide.git', within: null, branch: 'main' },
+    },
+    references: {
+      'https://github.com/ddoghq/spanwide/pull/60': {
+        kind: 'pr',
+        name: 'Dropped PR',
+        purpose: 'Old',
+        role: 'brief',
+        status: 'dropped',
+        manual: false,
+      },
+      'https://github.com/ddoghq/spanwide/issues/10': {
+        kind: 'issue',
+        name: 'Pinned issue',
+        purpose: 'Manual note',
+        role: 'brief',
+        status: 'active',
+        manual: true,
+      },
+    },
+  });
+
+  const body = buildSessionReportEdit(
+    session,
+    { stream: 'automatic', session: 'automatic' },
+    {},
+    [
+      {
+        key: '#65',
+        kind: 'pr',
+        name: 'PR 65 bench-compare',
+        purpose: 'Pull request under review.',
+        role: 'brief',
+        status: 'active',
+      },
+      {
+        key: 'https://github.com/ddoghq/spanwide/pull/65',
+        kind: 'pr',
+        name: 'Duplicate full URL',
+        purpose: 'Should deduplicate after #65',
+        role: 'background',
+        status: 'active',
+      },
+      {
+        key: '#42',
+        kind: 'issue',
+        name: 'Issue 42',
+        purpose: 'Tracking bug.',
+        role: 'dependency',
+        status: 'active',
+      },
+      {
+        key: '#60',
+        kind: 'pr',
+        name: 'Dropped PR',
+        purpose: 'Must not restore',
+        role: 'brief',
+        status: 'active',
+      },
+      {
+        key: '#10',
+        kind: 'issue',
+        name: 'Renamed issue',
+        purpose: 'Should keep manual fields',
+        role: 'background',
+        status: 'fulfilled',
+      },
+      {
+        key: '#99',
+        kind: 'link',
+        name: 'Link shorthand',
+        purpose: 'Links require full URLs',
+        role: 'background',
+        status: 'active',
+      },
+    ]
+  );
+
+  assert.ok(body);
+  assert.deepEqual(Object.keys(body.changes.references).sort(), [
+    'https://github.com/ddoghq/spanwide/issues/10',
+    'https://github.com/ddoghq/spanwide/issues/42',
+    'https://github.com/ddoghq/spanwide/pull/65',
+  ]);
+  assert.equal(body.changes.references['https://github.com/ddoghq/spanwide/pull/65'].name, 'PR 65 bench-compare');
+  assert.equal(body.changes.references['https://github.com/ddoghq/spanwide/issues/42'].kind, 'issue');
+  assert.deepEqual(body.changes.references['https://github.com/ddoghq/spanwide/issues/10'], {
+    kind: 'issue',
+    name: 'Pinned issue',
+    purpose: 'Manual note',
+    role: 'brief',
+    status: 'fulfilled',
+    manual: true,
+  });
+
+  // Non-GitHub remotes fail closed and skip #N proposals.
+  const gitlabSession = makeSession({
+    directory: {
+      path: '/repo/work',
+      repository: { url: 'git@gitlab.com:ddoghq/spanwide.git', within: null, branch: 'main' },
+    },
+  });
+  const skipped = buildSessionReportEdit(
+    gitlabSession,
+    { stream: 'automatic', session: 'automatic' },
+    {},
+    [
+      {
+        key: '#65',
+        kind: 'pr',
+        name: 'MR 65',
+        purpose: 'Not a GitHub remote',
+        role: 'brief',
+        status: 'active',
+      },
+    ]
+  );
+  assert.equal(skipped, null);
+});
+
 test('buildSessionReportEdit never wipes saved recap or branch on null/blank input, while next clears', () => {
   const session = makeSession({
     recap: { text: 'Existing recap', short: 'Recap' },
