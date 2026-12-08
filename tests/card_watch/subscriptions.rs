@@ -8,7 +8,12 @@ use std::{
         mpsc::{self, Receiver},
     },
 };
-use streams::{application, config::Config, runtime::native_markers::stream_tokens};
+use streams::{
+    application,
+    config::Config,
+    model::{Session, Stream, Title},
+    runtime::native_markers::stream_tokens,
+};
 
 #[path = "cards.rs"]
 mod cards;
@@ -52,21 +57,27 @@ impl NativeFixture {
     fn with_enrollment(enroll: bool) -> Self {
         let fixture = Fixture::new();
         let id = uuid::Uuid::new_v4().to_string();
-        let created_stream = fixture.ok(&["stream", "create", "--title", "Work"], None);
-        let stream_key = created_stream["key"].as_str().unwrap();
-        let stream = fixture.ok(&["stream", "show", stream_key], None);
+        let opened = application::open_records(&fixture.config()).unwrap();
+        let host = opened.host().as_str();
+        let stream_id = uuid::Uuid::new_v4().to_string();
+        let stream_rec = Stream::new(host, &stream_id, Title::new("Work", false), None).unwrap();
+        application::create_stream(opened.records(), &stream_rec).unwrap();
+        let stream = json!({
+            "key": format!("{host}/{stream_id}"),
+            "host_id": host,
+            "id": stream_id,
+        });
         let session = if enroll {
-            let pair = format!("pi/{id}");
-            let created_session = fixture.ok(
-                &[
-                    "session", "create", &pair, "--stream", stream_key, "--title", "Before",
-                ],
-                None,
-            );
-            fixture.ok(
-                &["session", "show", created_session["key"].as_str().unwrap()],
-                None,
-            )
+            let session_rec =
+                Session::new(host, "pi", &id, &stream_id, Title::new("Before", false)).unwrap();
+            application::create_session(opened.records(), &session_rec).unwrap();
+            json!({
+                "key": format!("{host}/pi/{id}"),
+                "host_id": host,
+                "stream_id": stream_id,
+                "harness": "pi",
+                "id": id,
+            })
         } else {
             Value::Null
         };

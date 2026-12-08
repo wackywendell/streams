@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
@@ -6,6 +7,10 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use streams::{
+    application,
+    config::{Config, ConfigKey, Strategy},
+};
 
 #[path = "card_watch/subscriptions.rs"]
 mod subscriptions;
@@ -19,9 +24,33 @@ impl Fixture {
         let fixture = Self {
             directory: tempfile::tempdir().unwrap(),
         };
-        fixture.ok(&["catalog", "init", "--sync", "none"], None);
-        fixture.ok(&["config", "set", "frontend.mode", "none"], None);
+        let config = fixture.config();
+        application::initialize_records(&config, Strategy::None, None, "main").unwrap();
+        config.set(ConfigKey::FrontendMode, "none").unwrap();
         fixture
+    }
+
+    fn environment(&self) -> BTreeMap<String, String> {
+        let home = self.directory.path();
+        BTreeMap::from([
+            ("HOME".into(), home.to_str().unwrap().into()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                home.join("config").to_str().unwrap().into(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                home.join("data").to_str().unwrap().into(),
+            ),
+            (
+                "XDG_STATE_HOME".into(),
+                home.join("state").to_str().unwrap().into(),
+            ),
+        ])
+    }
+
+    fn config(&self) -> Config {
+        Config::new(&self.environment(), self.directory.path()).unwrap()
     }
 
     fn root(&self) -> PathBuf {

@@ -216,6 +216,12 @@ impl CardProcess {
 #[test]
 fn real_card_activation_launches_a_persistent_artifact_reader() {
     let f = CardFixture::new();
+    // Explicitly select the `less` viewer mode since this test drives `less`'s `(END)` prompt.
+    f.native
+        .fixture
+        .config()
+        .set(streams::config::ConfigKey::HerdrViewerMode, "less")
+        .unwrap();
     f.native.fixture.ok(
         &[
             "artifact",
@@ -238,16 +244,16 @@ fn real_card_activation_launches_a_persistent_artifact_reader() {
             .iter()
             .any(|method| method == "tab.focus")
     });
-    {
+    let mut viewer = {
         let mut viewers = f.native.viewers.lock().unwrap();
         assert_eq!(viewers.len(), 1);
-        let viewer = &mut viewers[0];
-        viewer.until(|viewer| {
-            viewer.screen().contains("assessment output") && viewer.screen().contains("(END)")
-        });
-        viewer.send(b"q");
-        assert!(viewer.finish().success());
-    }
+        viewers.remove(0)
+    };
+    viewer.until(|viewer| {
+        viewer.screen().contains("assessment output") && viewer.screen().contains("(END)")
+    });
+    viewer.send(b"q");
+    assert!(viewer.finish().success());
     card.send(b"q");
     card.finish(true);
 }

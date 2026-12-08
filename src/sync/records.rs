@@ -495,25 +495,8 @@ impl RecordSync {
         let base_oids = git.tree_oids(&base_oid)?;
         let local_oids = git.tree_oids(local)?;
         let remote_oids = git.tree_oids(remote)?;
-        let local_changes = changed_oids(&base_oids, &local_oids);
-        let remote_changes = changed_oids(&base_oids, &remote_oids);
-        if !local_changes.is_disjoint(&remote_changes) {
-            return Err(invalid(
-                "concurrent changes touch the same record file; resolve explicitly, without text or domain merge",
-            ));
-        }
-        let mut combined = current;
-        for path in remote_changes {
-            match incoming.get(&path) {
-                Some(bytes) => {
-                    combined.insert(path, bytes.clone());
-                }
-                None => {
-                    combined.remove(&path);
-                }
-            }
-        }
-        decode_record_tree(&combined)?;
+        let combined =
+            plan_disjoint_merge(&base_oids, &local_oids, &remote_oids, current, &incoming)?;
         let temporary =
             tempfile::tempdir_in(self.root.join(".catalog-staging")).map_err(invalid)?;
         let index = temporary.path().join("index");
@@ -898,6 +881,36 @@ fn changed_oids(before: &OidTree, after: &OidTree) -> BTreeSet<PathBuf> {
         .filter(|path| before.get(*path) != after.get(*path))
         .cloned()
         .collect()
+}
+
+/// Pure disjoint-file merge planner: combines non-overlapping local and remote path changes
+/// against a common base OID map and validates the resulting record tree without touching Git.
+fn plan_disjoint_merge(
+    base_oids: &OidTree,
+    local_oids: &OidTree,
+    remote_oids: &OidTree,
+    mut current: Tree,
+    incoming: &Tree,
+) -> Result<Tree, StorageError> {
+    let local_changes = changed_oids(base_oids, local_oids);
+    let remote_changes = changed_oids(base_oids, remote_oids);
+    if !local_changes.is_disjoint(&remote_changes) {
+        return Err(invalid(
+            "concurrent changes touch the same record file; resolve explicitly, without text or domain merge",
+        ));
+    }
+    for path in remote_changes {
+        match incoming.get(&path) {
+            Some(bytes) => {
+                current.insert(path, bytes.clone());
+            }
+            None => {
+                current.remove(&path);
+            }
+        }
+    }
+    decode_record_tree(&current)?;
+    Ok(current)
 }
 
 #[cfg(test)]

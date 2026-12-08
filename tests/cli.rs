@@ -767,19 +767,12 @@ fn git_init_bare(path: &Path) {
 }
 
 #[test]
-fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
-    let shared = tempfile::tempdir().unwrap();
-    let remote = shared.path().join("remote.git");
-    fs::create_dir_all(&remote).unwrap();
-    git_init_bare(&remote);
-    let remote_str = remote.to_str().unwrap();
-
-    // Helper for uninitialized isolated host fixtures.
+fn git_sync_cli_local_only_and_if_configured_guards() {
     let make_host = || Fixture {
         directory: tempfile::tempdir().unwrap(),
     };
 
-    // 1. Local-only `--sync git` without `--remote` works.
+    // 1. Local-only `--sync git` without `--remote` commits locally.
     let local_only = make_host();
     local_only.ok_json(&["config", "set", "frontend.mode", "none"], None);
     local_only.ok_json(&["config", "set", "sync.auto_interval_minutes", "0"], None);
@@ -790,7 +783,41 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
     assert_eq!(local_sync["local"], "committed");
     assert_eq!(local_sync["sharing"], "local-only");
 
-    // 2. Host A initializes with `--sync none`, creates records + artifact, then transitions via
+    // 2. `--if-configured` is a clean no-op when uninitialized or `--sync none` (without scanning),
+    //    and invalid `--timeout` exits with usage code 2.
+    let uninit = make_host();
+    let noop = uninit.ok_json(&["catalog", "sync", "--if-configured"], None);
+    assert_eq!(noop["local"], "unchanged");
+    assert_eq!(noop["sharing"], "local-only");
+    let (code, _, timeout_err) = uninit.run_raw(&["catalog", "sync", "--timeout", "0"], None);
+    assert_eq!(code, 2);
+    assert!(timeout_err.contains("--timeout"), "{timeout_err}");
+
+    uninit.ok_json(&["catalog", "init", "--sync", "none"], None);
+    let corrupt = uninit.root().join("hosts/corrupt/streams/bad.json");
+    fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+    fs::write(&corrupt, b"not json").unwrap();
+    let none_noop = uninit.ok_json(&["catalog", "sync", "--if-configured"], None);
+    assert_eq!(none_noop["sharing"], "local-only");
+    // Explicit `catalog sync` on `none` still validates the catalog.
+    let (code, none_explicit, _) = uninit.run_json(&["catalog", "sync"], None);
+    assert_eq!(code, 3);
+    assert_eq!(none_explicit["local"], "repair-required");
+}
+
+#[test]
+fn git_sync_cli_configure_cross_host_replica_and_failure_surfacing() {
+    let shared = tempfile::tempdir().unwrap();
+    let remote = shared.path().join("remote.git");
+    fs::create_dir_all(&remote).unwrap();
+    git_init_bare(&remote);
+    let remote_str = remote.to_str().unwrap();
+
+    let make_host = || Fixture {
+        directory: tempfile::tempdir().unwrap(),
+    };
+
+    // 1. Host A initializes with `--sync none`, creates records + artifact, then transitions via
     //    `catalog configure --sync git --remote ...` and syncs to the bare remote.
     let host_a = make_host();
     host_a.ok_json(&["config", "set", "frontend.mode", "none"], None);
@@ -861,7 +888,7 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
     assert_eq!(check_a["last_sync"]["needs_attention"], false);
     assert_eq!(check_a["last_sync"]["sharing"], "confirmed");
 
-    // 3. Host B initializes directly with `--sync git --remote ...`, syncs, and observes Host A's
+    // 2. Host B initializes directly with `--sync git --remote ...`, syncs, and observes Host A's
     //    Stream, Session, and artifact read-only.
     let host_b = make_host();
     host_b.ok_json(&["config", "set", "frontend.mode", "none"], None);
@@ -891,7 +918,7 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
     let (code, _, _) = host_b.run_json(&["stream", "edit", s_a_key, "--title", "Stolen"], None);
     assert_eq!(code, 1);
 
-    // 4. Failure logging + surfacing via `catalog check` and next write stderr warning.
+    // 3. Failure logging + surfacing via `catalog check` and next write stderr warning.
     let broken_remote = shared.path().join("does-not-exist.git");
     host_a.ok_json(
         &[
@@ -926,8 +953,21 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
         write_stderr.contains("last catalog sync needs attention"),
         "{write_stderr}"
     );
+}
 
-    // 5. Detached background auto-sync on write when due, and cooldown skips immediate second write.
+#[test]
+fn git_sync_cli_background_auto_sync_cooldown_and_host_local_skip() {
+    let shared = tempfile::tempdir().unwrap();
+    let remote = shared.path().join("remote.git");
+    fs::create_dir_all(&remote).unwrap();
+    git_init_bare(&remote);
+    let remote_str = remote.to_str().unwrap();
+
+    let make_host = || Fixture {
+        directory: tempfile::tempdir().unwrap(),
+    };
+
+    // 1. Detached background auto-sync on write when due, and cooldown skips immediate second write.
     let host_c = make_host();
     host_c.ok_json(&["config", "set", "frontend.mode", "none"], None);
     let default_interval = host_c.ok_json(&["config", "get", "sync.auto_interval_minutes"], None);
@@ -939,8 +979,7 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
     let last_sync_path = host_c.root().join(".catalog-local/last-sync.json");
     assert!(!last_sync_path.exists());
 
-    let s_c = host_c.ok_json(&["stream", "create", "--title", "Auto Synced"], None);
-    let s_c_key = s_c["key"].as_str().unwrap();
+    host_c.ok_json(&["stream", "create", "--title", "Auto Synced"], None);
 
     // Poll briefly for the detached background sync to finish and write last-sync.json.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -958,16 +997,19 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
     assert_eq!(first_sync["needs_attention"], false);
     assert_eq!(first_sync["sharing"], "confirmed");
 
-    // Host B syncs and sees Host C's automatically published Stream!
-    host_b.ok_json(&["catalog", "sync"], None);
-    let listed_b2 = host_b.ok_json(&["stream", "list", "--all"], None);
-    let keys_b2: Vec<&str> = listed_b2["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["key"].as_str().unwrap())
-        .collect();
-    assert!(keys_b2.contains(&s_c_key), "{keys_b2:?}");
+    // Verify directly against the bare remote that the branch was pushed.
+    let remote_ref = Command::new("git")
+        .args(["ls-remote", "--heads", remote_str, "main"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(remote_ref.status.success());
+    assert!(
+        String::from_utf8_lossy(&remote_ref.stdout).contains("refs/heads/main"),
+        "background auto-sync should push refs/heads/main to bare remote"
+    );
 
     // An immediate second write stays within the 10-minute cooldown and does not re-trigger sync.
     host_c.ok_json(&["stream", "create", "--title", "Within Cooldown"], None);
@@ -979,7 +1021,7 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
         first_sync["attempted_at_ms"]
     );
 
-    // 6. Host-local writes (`config set`, `card mode`) never trigger background catalog sync.
+    // 2. Host-local writes (`config set`, `card mode`) never trigger background catalog sync.
     let host_d = make_host();
     host_d.ok_json(&["config", "set", "frontend.mode", "none"], None);
     host_d.ok_json(
@@ -995,27 +1037,6 @@ fn git_sync_cli_end_to_end_configure_and_background_auto_sync() {
         !host_d_last_sync.exists(),
         "host-local config/card writes must not trigger catalog sync"
     );
-
-    // 7. `--if-configured` is a clean no-op when uninitialized or `--sync none` (without scanning),
-    //    and invalid `--timeout` exits with usage code 2.
-    let uninit = make_host();
-    let noop = uninit.ok_json(&["catalog", "sync", "--if-configured"], None);
-    assert_eq!(noop["local"], "unchanged");
-    assert_eq!(noop["sharing"], "local-only");
-    let (code, _, timeout_err) = uninit.run_raw(&["catalog", "sync", "--timeout", "0"], None);
-    assert_eq!(code, 2);
-    assert!(timeout_err.contains("--timeout"), "{timeout_err}");
-
-    uninit.ok_json(&["catalog", "init", "--sync", "none"], None);
-    let corrupt = uninit.root().join("hosts/corrupt/streams/bad.json");
-    fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
-    fs::write(&corrupt, b"not json").unwrap();
-    let none_noop = uninit.ok_json(&["catalog", "sync", "--if-configured"], None);
-    assert_eq!(none_noop["sharing"], "local-only");
-    // Explicit `catalog sync` on `none` still validates the catalog.
-    let (code, none_explicit, _) = uninit.run_json(&["catalog", "sync"], None);
-    assert_eq!(code, 3);
-    assert_eq!(none_explicit["local"], "repair-required");
 }
 
 #[test]

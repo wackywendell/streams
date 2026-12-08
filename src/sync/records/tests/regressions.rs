@@ -250,7 +250,7 @@ fn install_refuses_symlinked_ancestors_and_leaf_for_both_replacement_and_deletio
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("catalog");
         setup(&root, "host");
-        let sync = transport(&root, "host", None);
+        let sync = RecordSync::from_config(&root, "host", None, "records-v2".into());
         let relative = PathBuf::from("hosts/host/streams/work.json");
         let old = fs::read(root.join(&relative)).unwrap();
         let mut new = old.clone();

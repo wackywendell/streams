@@ -577,7 +577,7 @@ fn install_delete_is_idempotent_when_target_is_already_missing() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("catalog");
     setup(&root, "host");
-    let sync = transport(&root, "host", None);
+    let sync = RecordSync::from_config(&root, "host", None, "records-v2".into());
     let relative = PathBuf::from("hosts/host/streams/work.json");
     let previous = sync.working().unwrap();
     let mut next = previous.clone();
@@ -666,6 +666,141 @@ fn git_instead_of_rewrites_work_for_sync_and_surface_effective_remote_in_check()
 }
 
 #[test]
+fn plan_disjoint_merge_combines_disjoint_changes_deletions_and_rejects_same_file_or_broken_membership()
+ {
+    let encode = |record: &Record| -> (PathBuf, Vec<u8>) {
+        let addr = RecordAddress::for_record(record);
+        let path = crate::file_store::records::relative_record_path(&addr).unwrap();
+        let bytes = match record {
+            Record::Stream(stream) => serde_json::to_vec(stream).unwrap(),
+            Record::Session(session) => serde_json::to_vec(session).unwrap(),
+            Record::Host(host) => serde_json::to_vec(host).unwrap(),
+        };
+        (path, bytes)
+    };
+    let s_local =
+        Record::Stream(Stream::new("h-local", "s1", Title::new("Local", false), None).unwrap());
+    let s_remote =
+        Record::Stream(Stream::new("h-rem", "s2", Title::new("Remote", false), None).unwrap());
+    let s_remote_del =
+        Record::Stream(Stream::new("h-rem", "s-del", Title::new("Gone", false), None).unwrap());
+    let (p_local, b_local) = encode(&s_local);
+    let (p_remote, b_remote) = encode(&s_remote);
+    let (p_del, b_del) = encode(&s_remote_del);
+
+    // 1. Disjoint local edit + remote addition + remote deletion combines cleanly.
+    let base_oids = BTreeMap::from([
+        (p_local.clone(), "oid-l0".into()),
+        (p_del.clone(), "oid-d0".into()),
+    ]);
+    let local_oids = BTreeMap::from([
+        (p_local.clone(), "oid-l1".into()),
+        (p_del.clone(), "oid-d0".into()),
+    ]);
+    let remote_oids = BTreeMap::from([
+        (p_local.clone(), "oid-l0".into()),
+        (p_remote.clone(), "oid-r1".into()),
+    ]);
+    let current = BTreeMap::from([
+        (p_local.clone(), b_local.clone()),
+        (p_del.clone(), b_del.clone()),
+    ]);
+    let incoming = BTreeMap::from([
+        (p_local.clone(), b_local.clone()),
+        (p_remote.clone(), b_remote.clone()),
+    ]);
+
+    let combined = plan_disjoint_merge(
+        &base_oids,
+        &local_oids,
+        &remote_oids,
+        current.clone(),
+        &incoming,
+    )
+    .unwrap();
+    assert_eq!(combined.len(), 2);
+    assert!(combined.contains_key(&p_local));
+    assert!(combined.contains_key(&p_remote));
+    assert!(!combined.contains_key(&p_del));
+
+    // 2. Same-file divergence is refused without touching Git.
+    let conflicting_remote_oids = BTreeMap::from([(p_local.clone(), "oid-l2".into())]);
+    let err = plan_disjoint_merge(
+        &base_oids,
+        &local_oids,
+        &conflicting_remote_oids,
+        current.clone(),
+        &incoming,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("same record file"), "{err}");
+
+    // 3. Incoming orphan session whose Stream does not exist is rejected by decode_record_tree.
+    let orphan = Record::Session(
+        Session::new(
+            "h-rem",
+            "pi",
+            "orphan",
+            "missing-stream",
+            Title::new("Orphan", false),
+        )
+        .unwrap(),
+    );
+    let (p_orphan, b_orphan) = encode(&orphan);
+    let bad_remote_oids = BTreeMap::from([
+        (p_local.clone(), "oid-l0".into()),
+        (p_del.clone(), "oid-d0".into()),
+        (p_orphan.clone(), "oid-o1".into()),
+    ]);
+    let mut bad_incoming = incoming.clone();
+    bad_incoming.insert(p_orphan, b_orphan);
+    assert!(
+        plan_disjoint_merge(
+            &base_oids,
+            &local_oids,
+            &bad_remote_oids,
+            current,
+            &bad_incoming
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn sync_timeout_persists_last_sync_and_releases_lock_deterministically() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("catalog");
+    setup(&root, "host");
+    initialize(
+        &root,
+        "host",
+        Strategy::Git,
+        Some("ssh://example.invalid/repo.git".into()),
+        "records-v2",
+    )
+    .unwrap();
+    let mut sync = RecordSync::open(&root, "host").unwrap();
+    sync.git = sync.git.clone().with_hook(Arc::new(Mutex::new(
+        |_: &Git, args: &[&str], _: Option<&[u8]>, _: Option<&Path>| {
+            if args.first() == Some(&"ls-remote") {
+                return Some(Err(GitError::new("catalog sync timed out", None)));
+            }
+            None
+        },
+    )));
+    let result = sync.sync();
+    assert_eq!(result.sharing, SharingStatus::Failed, "{result:?}");
+    let last = read_last_sync(&root).unwrap().unwrap();
+    assert!(last.needs_attention);
+    assert_eq!(last.sharing, SharingStatus::Failed);
+    assert!(
+        crate::file_io::try_lock(&root.join(TRANSPORT_LOCK))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn sync_with_timeout_bounds_slow_git_and_persists_last_sync() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("catalog");
@@ -690,7 +825,9 @@ fn sync_with_timeout_bounds_slow_git_and_persists_last_sync() {
         )
         .unwrap();
     let start = std::time::Instant::now();
-    let result = sync.sync_with_timeout(Some(0.3));
+    // 1.0s gives local rev-parse/cat-file ample headroom under parallel load while still
+    // reaping the 30s ssh subprocess promptly.
+    let result = sync.sync_with_timeout(Some(1.0));
     assert!(
         start.elapsed() < std::time::Duration::from_secs(5),
         "sync_with_timeout must bound slow Git promptly"

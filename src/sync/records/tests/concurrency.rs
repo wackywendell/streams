@@ -33,48 +33,59 @@ fn save_during_network(root: &Path, host: &str, goal: &str) -> Result<(), GitErr
     Ok(())
 }
 
-#[test]
-fn network_calls_leave_catalog_writable_and_push_only_the_prepared_snapshot() {
-    for phase in ["ls-remote", "fetch", "push"] {
-        let directory = tempfile::tempdir().unwrap();
-        let remote = directory.path().join("remote");
-        bare(&remote);
-        let seed = directory.path().join("seed");
-        setup(&seed, "seed");
-        assert_eq!(
-            transport(&seed, "seed", Some(&remote)).sync().sharing,
-            SharingStatus::Confirmed
-        );
-        let root = directory.path().join("catalog");
-        let records = setup(&root, "host");
-        let mut sync = transport(&root, "host", Some(&remote));
-        let observed_root = root.clone();
-        sync.git = sync.git.clone().with_hook(Arc::new(Mutex::new(
-            move |_: &Git, args: &[&str], _: Option<&[u8]>, _: Option<&Path>| {
-                if args[0] == phase
-                    && let Err(error) = save_during_network(&observed_root, "host", phase)
-                {
-                    return Some(Err(error));
-                }
-                None
-            },
-        )));
-        let result = sync.sync();
-        assert_eq!(
-            result.sharing,
-            SharingStatus::Confirmed,
-            "{phase}: {}",
-            result.detail
-        );
-        assert_eq!(
-            stream(&records, "host")
-                .goal
-                .as_ref()
-                .map(|g| g.text.as_str()),
-            Some(phase)
-        );
-        let address = RecordAddress::stream("host", "work").unwrap();
-        let path = crate::file_store::records::relative_record_path(&address).unwrap();
+fn assert_network_phase_leaves_catalog_writable(phase: &'static str) {
+    let directory = tempfile::tempdir().unwrap();
+    let remote = directory.path().join("remote");
+    bare(&remote);
+    let seed = directory.path().join("seed");
+    setup(&seed, "seed");
+    assert_eq!(
+        transport(&seed, "seed", Some(&remote)).sync().sharing,
+        SharingStatus::Confirmed
+    );
+    let root = directory.path().join("catalog");
+    let records = setup(&root, "host");
+    let mut sync = transport(&root, "host", Some(&remote));
+    let observed_root = root.clone();
+    sync.git = sync.git.clone().with_hook(Arc::new(Mutex::new(
+        move |_: &Git, args: &[&str], _: Option<&[u8]>, _: Option<&Path>| {
+            if args[0] == phase
+                && let Err(error) = save_during_network(&observed_root, "host", phase)
+            {
+                return Some(Err(error));
+            }
+            None
+        },
+    )));
+    let result = sync.sync();
+    assert_eq!(
+        result.sharing,
+        SharingStatus::Confirmed,
+        "{phase}: {}",
+        result.detail
+    );
+    assert_eq!(
+        stream(&records, "host")
+            .goal
+            .as_ref()
+            .map(|g| g.text.as_str()),
+        Some(phase)
+    );
+    let address = RecordAddress::stream("host", "work").unwrap();
+    let path = crate::file_store::records::relative_record_path(&address).unwrap();
+    let published = RecordSync::tree(&Git::new(&remote, 30.0), "refs/heads/records-v2").unwrap();
+    let Record::Stream(published) =
+        crate::file_store::records::decode_record(&address, &published[&path]).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        published.goal.as_ref().map(|g| g.text.as_str()),
+        (phase != "push").then_some(phase)
+    );
+    if phase == "push" {
+        sync.git = Git::new(&root, 30.0);
+        assert_eq!(sync.sync().sharing, SharingStatus::Confirmed);
         let published =
             RecordSync::tree(&Git::new(&remote, 30.0), "refs/heads/records-v2").unwrap();
         let Record::Stream(published) =
@@ -84,24 +95,24 @@ fn network_calls_leave_catalog_writable_and_push_only_the_prepared_snapshot() {
         };
         assert_eq!(
             published.goal.as_ref().map(|g| g.text.as_str()),
-            (phase != "push").then_some(phase)
+            Some("push")
         );
-        if phase == "push" {
-            sync.git = Git::new(&root, 30.0);
-            assert_eq!(sync.sync().sharing, SharingStatus::Confirmed);
-            let published =
-                RecordSync::tree(&Git::new(&remote, 30.0), "refs/heads/records-v2").unwrap();
-            let Record::Stream(published) =
-                crate::file_store::records::decode_record(&address, &published[&path]).unwrap()
-            else {
-                unreachable!()
-            };
-            assert_eq!(
-                published.goal.as_ref().map(|g| g.text.as_str()),
-                Some("push")
-            );
-        }
     }
+}
+
+#[test]
+fn ls_remote_leaves_catalog_writable_and_publishes_concurrent_save() {
+    assert_network_phase_leaves_catalog_writable("ls-remote");
+}
+
+#[test]
+fn fetch_leaves_catalog_writable_and_publishes_concurrent_save() {
+    assert_network_phase_leaves_catalog_writable("fetch");
+}
+
+#[test]
+fn push_leaves_catalog_writable_and_pushes_only_the_prepared_snapshot() {
+    assert_network_phase_leaves_catalog_writable("push");
 }
 
 #[test]

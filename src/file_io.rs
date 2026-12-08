@@ -73,7 +73,6 @@ pub(crate) fn ensure_directory(path: &Path, create: bool) -> Result<(), StorageE
             }
         }
         // The name must survive in its parent before any durable receipt relies on it.
-        sync_directory(path)?;
         sync_directory(parent)?;
     }
     if path.exists() && !path.is_dir() {
