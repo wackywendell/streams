@@ -49,9 +49,12 @@ async function main() {
       const runner = createProcessRunner(process.env);
       const cli = new AgyStreamsCli(cwd, runner, process.env, "agy");
       const lsClient = new AgyConversationClient(process.env);
+      const forced = Boolean(current.force);
+      const prevMeta = store.readMeta(conversationId);
+      const startedAt = Date.now();
 
       try {
-        await runAgyReport({
+        const result = await runAgyReport({
           conversationId,
           cwd,
           transcriptPath,
@@ -60,24 +63,68 @@ async function main() {
           readTranscript,
           createGenerator: (opts) => createAgyCliGenerator({ ...opts, runner }),
           stateStore: store,
-          force: Boolean(current.force),
+          force: forced,
           instructions: typeof current.instructions === "string" ? current.instructions : "",
         });
-      } catch (error) {
-        try {
-          const cfg = await cli.getConfig();
-          if (cfg?.agy?.reporting?.session_logging || process.env.STREAMS_AGY_DEBUG === "1") {
-            store.appendLog(conversationId, {
-              type: "worker_error",
-              error: error instanceof Error ? error.message : String(error),
-            });
+        const durationMs = Date.now() - startedAt;
+        if (result?.reported) {
+          store.recordRun(conversationId, {
+            status: "ok",
+            at: Date.now(),
+            durationMs,
+            forced,
+          });
+          if (prevMeta.lastRun?.status === "error") {
+            try {
+              await cli.writeReportErrorLabel(null);
+            } catch {
+              // Best-effort outside Herdr.
+            }
           }
+        } else if (forced || (!prevMeta.lastRun && result?.reason !== "no_new_steps")) {
+          store.recordRun(conversationId, {
+            status: "skipped",
+            at: Date.now(),
+            durationMs,
+            forced,
+            reason: result?.reason || "skipped",
+          });
+        }
+      } catch (error) {
+        const durationMs = Date.now() - startedAt;
+        const message = error instanceof Error ? error.message : String(error);
+        try {
+          store.recordRun(conversationId, {
+            status: "error",
+            at: Date.now(),
+            durationMs,
+            forced,
+            error: message,
+          });
         } catch {
           // Ignore secondary errors while recording worker failure.
+        }
+        try {
+          store.appendLog(conversationId, {
+            type: "worker_error",
+            error: message,
+            durationMs,
+            forced,
+          });
+        } catch {
+          // Ignore secondary errors while logging worker failure.
+        }
+        try {
+          await cli.writeReportErrorLabel(message);
+        } catch {
+          // Best-effort outside Herdr.
         }
       }
 
       current = store.consumePending(conversationId);
+      if (current) {
+        store.updateActiveRun(conversationId, { forced: Boolean(current.force) });
+      }
     }
   } finally {
     release();

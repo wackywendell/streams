@@ -55,14 +55,44 @@ export class ConversationStateStore {
     return join(this.logsDir, `${sanitizeId(conversationId)}.jsonl`);
   }
 
-  isLocked(conversationId) {
+  getActiveRun(conversationId) {
     const lockDir = this.lockPath(conversationId);
-    if (!existsSync(lockDir)) return false;
+    if (!existsSync(lockDir)) return null;
     try {
       const holderPid = Number.parseInt(readFileSync(join(lockDir, "pid"), "utf8").trim(), 10);
-      return Number.isInteger(holderPid) && isPidAlive(holderPid);
+      if (!Number.isInteger(holderPid) || !isPidAlive(holderPid)) return null;
+      let startedAt = null;
+      let forced = false;
+      try {
+        const info = JSON.parse(readFileSync(join(lockDir, "info.json"), "utf8"));
+        if (typeof info?.startedAt === "number" && Number.isFinite(info.startedAt)) {
+          startedAt = info.startedAt;
+        }
+        forced = Boolean(info?.forced);
+      } catch {
+        // Older or mid-creation lock without info.json.
+      }
+      return { pid: holderPid, startedAt, forced };
     } catch {
-      return false;
+      return null;
+    }
+  }
+
+  isLocked(conversationId) {
+    return this.getActiveRun(conversationId) !== null;
+  }
+
+  updateActiveRun(conversationId, { forced = false } = {}) {
+    const lockDir = this.lockPath(conversationId);
+    if (!existsSync(lockDir)) return;
+    try {
+      writeFileSync(
+        join(lockDir, "info.json"),
+        JSON.stringify({ pid: process.pid, startedAt: Date.now(), forced: Boolean(forced) }),
+        "utf8"
+      );
+    } catch {
+      // Best-effort metadata update while holding lock.
     }
   }
 
@@ -80,6 +110,15 @@ export class ConversationStateStore {
       try {
         mkdirSync(lockDir);
         writeFileSync(pidFile, String(process.pid), "utf8");
+        writeFileSync(
+          join(lockDir, "info.json"),
+          JSON.stringify({
+            pid: process.pid,
+            startedAt: Date.now(),
+            forced: Boolean(payload?.force),
+          }),
+          "utf8"
+        );
         return () => {
           rmSync(lockDir, { recursive: true, force: true });
         };
@@ -142,21 +181,60 @@ export class ConversationStateStore {
 
   readMeta(conversationId) {
     const file = this.metaPath(conversationId);
-    if (!existsSync(file)) return { lastStepIndex: -1, lastReportedTurns: 0 };
+    if (!existsSync(file)) return { lastStepIndex: -1, lastReportedTurns: 0, lastRun: null };
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8"));
+      const rawRun = parsed?.lastRun;
+      const lastRun =
+        rawRun && typeof rawRun === "object" && typeof rawRun.status === "string"
+          ? {
+              status: rawRun.status,
+              at: typeof rawRun.at === "number" && Number.isFinite(rawRun.at) ? rawRun.at : null,
+              durationMs:
+                typeof rawRun.durationMs === "number" && Number.isFinite(rawRun.durationMs)
+                  ? rawRun.durationMs
+                  : null,
+              forced: Boolean(rawRun.forced),
+              ...(typeof rawRun.reason === "string" && rawRun.reason ? { reason: rawRun.reason } : {}),
+              ...(typeof rawRun.error === "string" && rawRun.error ? { error: rawRun.error } : {}),
+            }
+          : null;
       return {
         lastStepIndex: Number.isInteger(parsed?.lastStepIndex) ? parsed.lastStepIndex : -1,
         lastReportedTurns: Number.isInteger(parsed?.lastReportedTurns) ? parsed.lastReportedTurns : 0,
+        lastRun,
       };
     } catch {
-      return { lastStepIndex: -1, lastReportedTurns: 0 };
+      return { lastStepIndex: -1, lastReportedTurns: 0, lastRun: null };
     }
   }
 
   writeMeta(conversationId, meta) {
     mkdirSync(this.metaDir, { recursive: true });
-    writeFileSync(this.metaPath(conversationId), JSON.stringify(meta), "utf8");
+    const next = Object.hasOwn(meta, "lastRun")
+      ? meta
+      : { ...meta, lastRun: this.readMeta(conversationId).lastRun };
+    writeFileSync(this.metaPath(conversationId), JSON.stringify(next), "utf8");
+  }
+
+  recordRun(conversationId, run) {
+    const current = this.readMeta(conversationId);
+    const normalized = {
+      status: String(run?.status || "ok"),
+      at: typeof run?.at === "number" && Number.isFinite(run.at) ? run.at : Date.now(),
+      durationMs:
+        typeof run?.durationMs === "number" && Number.isFinite(run.durationMs)
+          ? Math.max(0, Math.round(run.durationMs))
+          : 0,
+      forced: Boolean(run?.forced),
+      ...(typeof run?.reason === "string" && run.reason ? { reason: run.reason } : {}),
+      ...(typeof run?.error === "string" && run.error ? { error: run.error } : {}),
+    };
+    this.writeMeta(conversationId, {
+      lastStepIndex: current.lastStepIndex,
+      lastReportedTurns: current.lastReportedTurns,
+      lastRun: normalized,
+    });
   }
 
   appendLog(conversationId, event) {

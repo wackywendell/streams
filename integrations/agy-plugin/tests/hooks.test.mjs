@@ -153,7 +153,13 @@ test("session-start.mjs exits immediately under STREAMS_AGY_WORKER=1 and syncs e
     assert.equal(ls.getTitle(), "Streams Title");
     assert.ok(ls.requests.some((r) => r.method === "UpdateConversation" && r.csrf === "csrf-test"));
     const hcLines = readFileSync(hcLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.deepEqual(hcLines[0], ["label", "term-42", "streams.session=h1/agy/conv-123", "streams.stream=h1/st-9"]);
+    assert.deepEqual(hcLines[0], [
+      "label",
+      "term-42",
+      "streams.session=h1/agy/conv-123",
+      "streams.stream=h1/st-9",
+      "streams.report_error=",
+    ]);
   } finally {
     await ls.close();
     rmSync(tmp, { recursive: true, force: true });
@@ -309,6 +315,9 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
       }),
       env: {
         ...process.env,
+        AGY_LLM_GATEWAY_URL: "",
+        GEMINI_API_KEY: "",
+        GOOGLE_API_KEY: "",
         PLUGIN_DATA: stateDir,
         STREAMS_BIN_PATH: fakeStreams,
         HC_BIN_PATH: fakeHc,
@@ -319,20 +328,25 @@ test("stop.mjs spawns detached worker using configured agy.command/model and cle
     assert.equal(run.status, 0);
     assert.equal(run.stdout.trim(), "{}");
 
-    await waitFor(() => ls.getTitle() === "Hook Worker" && ls.requests.some((r) => r.method === "DeleteConversation"));
+    await waitFor(
+      () => ls.getTitle() === "Hook Worker" && ls.requests.some((r) => r.method === "DeleteConversation"),
+      15_000
+    );
 
     const agyCalls = readFileSync(agyCallsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.deepEqual(agyCalls.map((c) => c.task), ["enroll", "session", "stream"]);
+    assert.deepEqual(agyCalls.map((c) => c.task), ["enroll", "session"]);
     for (const call of agyCalls) {
       assert.equal(call.workerEnv, "1");
       assert.ok(call.args.includes("--model"));
       assert.ok(call.args.includes("claude-haiku-4.5"));
+      assert.ok(call.args.includes("--effort"));
+      assert.ok(call.args.includes("low"));
     }
     const deletedIds = ls.requests
       .filter((r) => r.method === "DeleteConversation")
       .map((r) => r.body.conversationId)
       .sort();
-    assert.deepEqual(deletedIds, ["ephemeral-enroll", "ephemeral-session", "ephemeral-stream"]);
+    assert.deepEqual(deletedIds, ["ephemeral-enroll", "ephemeral-session"]);
   } finally {
     await ls.close();
     rmSync(tmp, { recursive: true, force: true });
@@ -444,6 +458,10 @@ test("pre-invocation.mjs intercepts /streams:{status,name,report} locally withou
 
     const env = {
       ...process.env,
+      AGY_LLM_GATEWAY_URL: "",
+      GEMINI_API_KEY: "",
+      GOOGLE_API_KEY: "",
+      HC_TERMINAL_ID: "",
       PLUGIN_DATA: stateDir,
       STREAMS_BIN_PATH: fakeStreams,
       ANTIGRAVITY_LS_ADDRESS: ls.address,
@@ -464,7 +482,7 @@ test("pre-invocation.mjs intercepts /streams:{status,name,report} locally withou
       assert.equal(res.stdout.trim(), "{}", label);
     }
 
-    // /streams:status renders status via plain systemMessage (no metadata) and terminates.
+    // /streams:status renders status inline via systemMessage.metadata.user_markdown and terminates.
     const statusRes = await runHook(PRE_INVOCATION, {
       input: JSON.stringify({
         conversationId: "conv-pre-1",
@@ -478,9 +496,9 @@ test("pre-invocation.mjs intercepts /streams:{status,name,report} locally withou
     const statusOut = JSON.parse(statusRes.stdout);
     assert.equal(statusOut.terminationBehavior, "terminate");
     assert.equal(statusOut.injectSteps.length, 1);
-    assert.equal(statusOut.injectSteps[0].systemMessage.metadata, undefined);
-    assert.match(statusOut.injectSteps[0].systemMessage.systemMessage, /Streams mise releases/);
-    assert.match(statusOut.injectSteps[0].systemMessage.systemMessage, /initial lane/);
+    assert.equal(statusOut.injectSteps[0].systemMessage.systemMessage, "");
+    assert.match(statusOut.injectSteps[0].systemMessage.metadata.user_markdown, /Streams mise releases/);
+    assert.match(statusOut.injectSteps[0].systemMessage.metadata.user_markdown, /initial lane/);
 
     // /streams:name updates Session title as manual AND mirrors to agy via LS.
     const nameRes = await runHook(PRE_INVOCATION, {
@@ -495,7 +513,11 @@ test("pre-invocation.mjs intercepts /streams:{status,name,report} locally withou
     assert.equal(nameRes.status, 0);
     const nameOut = JSON.parse(nameRes.stdout);
     assert.equal(nameOut.terminationBehavior, "terminate");
-    assert.match(nameOut.injectSteps[0].systemMessage.systemMessage, /Session title set to "releases" \(manual\)/);
+    assert.equal(nameOut.injectSteps[0].systemMessage.systemMessage, "");
+    assert.match(
+      nameOut.injectSteps[0].systemMessage.metadata.user_markdown,
+      /Session title set to "releases" \(manual\)/
+    );
     assert.equal(ls.getTitle(), "releases");
     assert.deepEqual(JSON.parse(readFileSync(stateFile, "utf8")).session.title, {
       text: "releases",
@@ -550,16 +572,265 @@ test("pre-invocation.mjs intercepts /streams:{status,name,report} locally withou
     assert.equal(reportRes.status, 0);
     const reportOut = JSON.parse(reportRes.stdout);
     assert.equal(reportOut.terminationBehavior, "terminate");
+    assert.equal(reportOut.injectSteps[0].systemMessage.systemMessage, "");
     assert.match(
-      reportOut.injectSteps[0].systemMessage.systemMessage,
+      reportOut.injectSteps[0].systemMessage.metadata.user_markdown,
       /Streams report started in background \(instructions: highlight v0\.2\.1 pruning fix\)/
     );
 
-    await waitFor(() => existsSync(agyCallsLog) && readFileSync(agyCallsLog, "utf8").includes("highlight v0.2.1 pruning fix"));
+    const preMetaFile = join(stateDir, "state", "conv-pre-1.json");
+    await waitFor(
+      () =>
+        existsSync(agyCallsLog) &&
+        readFileSync(agyCallsLog, "utf8").includes("highlight v0.2.1 pruning fix") &&
+        existsSync(preMetaFile) &&
+        JSON.parse(readFileSync(preMetaFile, "utf8")).lastRun?.status === "ok",
+      15_000
+    );
     const agyCalls = readFileSync(agyCallsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.ok(agyCalls.some((c) => c.task === "session" && c.prompt.includes("USER INSTRUCTIONS") && c.prompt.includes("highlight v0.2.1 pruning fix")));
   } finally {
     await ls.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("worker records errors unconditionally, sets/clears streams.report_error label, and surfaces state in /streams:status and /streams:report", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "streams-agy-obs-"));
+  try {
+    const stateDir = join(tmp, "plugin-data");
+    const hcLog = join(tmp, "hc.log");
+    const agyModeFile = join(tmp, "agy-mode.txt");
+    const stateFile = join(tmp, "streams-state.json");
+    writeFileSync(agyModeFile, "fail", "utf8");
+    writeFileSync(stateFile, JSON.stringify({ session: null, stream: null }), "utf8");
+
+    const fakeHc = join(tmp, "fake-hc");
+    makeExecutable(
+      fakeHc,
+      `
+      const fs = require("node:fs");
+      fs.appendFileSync(${JSON.stringify(hcLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+      console.log("{}");
+      `
+    );
+
+    const fakeAgy = join(tmp, "fake-agy");
+    makeExecutable(
+      fakeAgy,
+      `
+      const fs = require("node:fs");
+      const mode = fs.readFileSync(${JSON.stringify(agyModeFile)}, "utf8").trim();
+      const rawStdin = fs.readFileSync(0, "utf8").trim();
+      const inputEvent = JSON.parse(rawStdin);
+      const prompt = inputEvent.message.content;
+      if (mode === "fail") {
+        console.error("upstream inference timed out");
+        process.exit(1);
+      }
+      if (mode === "slow") {
+        setTimeout(() => {
+          console.log(JSON.stringify({ event: "result", result: { conversation_id: "eph-slow", status: "SUCCESS", structured_output: { meaningful: true, stream: { title: "Recovered Stream" }, session: { title: "Recovered Session" } } } }));
+        }, 600);
+        return;
+      }
+      const task = prompt.includes('"task": "enroll"')
+        ? "enroll"
+        : prompt.includes('"task": "session"')
+          ? "session"
+          : "stream";
+      const structured_output = task === "enroll"
+        ? { meaningful: true, stream: { title: "Recovered Stream" }, session: { title: "Recovered Session" } }
+        : task === "session"
+          ? { changes: { status: "active", recap: { text: "Recovered cleanly.", short: "Recovered" } }, reference_proposals: [] }
+          : { changes: {} };
+      console.log(JSON.stringify({ event: "result", result: { conversation_id: "eph-" + task, status: "SUCCESS", structured_output } }));
+      `
+    );
+
+    const fakeStreams = join(tmp, "fake-streams");
+    makeExecutable(
+      fakeStreams,
+      `
+      const fs = require("node:fs");
+      const args = process.argv.slice(2);
+      const stateFile = ${JSON.stringify(stateFile)};
+      const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      const save = () => fs.writeFileSync(stateFile, JSON.stringify(state), "utf8");
+      if (args[0] === "config" && args[1] === "get") {
+        console.log(JSON.stringify({
+          naming: { stream: "automatic", session: "automatic" },
+          agy: {
+            command: ${JSON.stringify(fakeAgy)},
+            naming: { session: false },
+            reporting: { mode: "automatic", enrollment: "automatic", frequency: 1, context: "trimmed", session_logging: false }
+          }
+        }));
+      } else if (args[0] === "session" && args[1] === "show") {
+        if (!state.session) {
+          console.log(JSON.stringify({ error: { kind: "not-found", message: "missing" } }));
+          process.exit(1);
+        }
+        console.log(JSON.stringify(state.session));
+      } else if (args[0] === "stream" && args[1] === "show") {
+        console.log(JSON.stringify(state.stream));
+      } else if (args[0] === "stream" && args[1] === "list") {
+        console.log(JSON.stringify({ items: [], unreadable: [], more: false }));
+      } else if (args[0] === "stream" && args[1] === "create") {
+        state.stream = { host_id: "h1", id: "st-1", title: { text: "Recovered Stream", manual: false }, goal: null, status: "active" };
+        save();
+        console.log(JSON.stringify({ key: "h1/st-1", files: [] }));
+      } else if (args[0] === "session" && args[1] === "create") {
+        state.session = {
+          host_id: "h1", harness: "agy", id: "conv-obs-1", stream_id: "st-1",
+          title: { text: "Recovered Session", manual: false }, status: "active",
+          recap: null, next: null, directory: { path: ${JSON.stringify(tmp)}, repository: null }, references: {}, artifacts: {}
+        };
+        save();
+        console.log(JSON.stringify({ key: "h1/agy/conv-obs-1", files: [] }));
+      } else if (args[0] === "session" && args[1] === "edit") {
+        const body = JSON.parse(fs.readFileSync(0, "utf8"));
+        Object.assign(state.session, body.changes);
+        save();
+        console.log(JSON.stringify({ key: "h1/agy/conv-obs-1", not_written: {} }));
+      } else if (args[0] === "stream" && args[1] === "edit") {
+        console.log(JSON.stringify({ key: "h1/st-1", not_written: {} }));
+      }
+      `
+    );
+
+    const txPath = join(tmp, "transcript.jsonl");
+    writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", content: "Investigate report failure" }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", content: "Checking logs." }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: stateDir,
+      STREAMS_BIN_PATH: fakeStreams,
+      HC_BIN_PATH: fakeHc,
+      HC_TERMINAL_ID: "term-obs",
+    };
+
+    // 1. Trigger a failing background report (with session_logging: false).
+    await runHook(STOP_HOOK, {
+      input: JSON.stringify({
+        conversationId: "conv-obs-1",
+        cwd: tmp,
+        transcriptPath: txPath,
+        terminationReason: "NO_TOOL_CALL",
+      }),
+      env,
+    });
+
+    const logFile = join(stateDir, "logs", "conv-obs-1.jsonl");
+    const metaFile = join(stateDir, "state", "conv-obs-1.json");
+    const readHcLines = () =>
+      existsSync(hcLog)
+        ? readFileSync(hcLog, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l))
+        : [];
+    await waitFor(
+      () =>
+        existsSync(logFile) &&
+        existsSync(metaFile) &&
+        readHcLines().some(
+          (args) =>
+            args[0] === "label" &&
+            args[1] === "term-obs" &&
+            args[2]?.startsWith("streams.report_error=") &&
+            args[2].includes("upstream inference timed out")
+        ),
+      15_000
+    );
+
+    const logEntries = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(logEntries[0].type, "worker_error");
+    assert.match(logEntries[0].error, /upstream inference timed out/);
+
+    const metaAfterFail = JSON.parse(readFileSync(metaFile, "utf8"));
+    assert.equal(metaAfterFail.lastRun.status, "error");
+    assert.match(metaAfterFail.lastRun.error, /upstream inference timed out/);
+
+    // 2. /streams:status surfaces the last failure even when unenrolled.
+    const statusFailRes = await runHook(PRE_INVOCATION, {
+      input: JSON.stringify({
+        conversationId: "conv-obs-1",
+        cwd: tmp,
+        invocationNum: 0,
+        lastUserInput: "/streams:status",
+      }),
+      env,
+    });
+    const statusFailMd = JSON.parse(statusFailRes.stdout).injectSteps[0].systemMessage.metadata.user_markdown;
+    assert.match(statusFailMd, /\*\*Last report failed\*\*/);
+    assert.match(statusFailMd, /upstream inference timed out/);
+
+    // 3. Recovery: switch fakeAgy to succeed, trigger /streams:report, verify streams.report_error= is cleared.
+    writeFileSync(agyModeFile, "ok", "utf8");
+    await runHook(PRE_INVOCATION, {
+      input: JSON.stringify({
+        conversationId: "conv-obs-1",
+        cwd: tmp,
+        transcriptPath: txPath,
+        invocationNum: 0,
+        lastUserInput: "/streams:report",
+      }),
+      env,
+    });
+
+    await waitFor(() => {
+      const meta = JSON.parse(readFileSync(metaFile, "utf8"));
+      return (
+        meta.lastRun?.status === "ok" &&
+        readHcLines().some(
+          (args) => args[0] === "label" && args[1] === "term-obs" && args[2] === "streams.report_error="
+        )
+      );
+    }, 15_000);
+
+    // 4. Active lock causes /streams:status to show "in progress" and /streams:report to say "already running; queued another pass".
+    const { ConversationStateStore } = await import("../lib/lock.mjs");
+    const store = new ConversationStateStore(stateDir);
+    const release = store.tryAcquire("conv-obs-1", { conversationId: "conv-obs-1", force: true });
+    assert.ok(release);
+    try {
+      const statusBusyRes = await runHook(PRE_INVOCATION, {
+        input: JSON.stringify({
+          conversationId: "conv-obs-1",
+          cwd: tmp,
+          invocationNum: 0,
+          lastUserInput: "/streams:status",
+        }),
+        env,
+      });
+      const statusBusyMd = JSON.parse(statusBusyRes.stdout).injectSteps[0].systemMessage.metadata.user_markdown;
+      assert.match(statusBusyMd, /\*\*Reporting:\*\* in progress/);
+
+      const reportBusyRes = await runHook(PRE_INVOCATION, {
+        input: JSON.stringify({
+          conversationId: "conv-obs-1",
+          cwd: tmp,
+          transcriptPath: txPath,
+          invocationNum: 0,
+          lastUserInput: "/streams:report",
+        }),
+        env,
+      });
+      const reportBusyMd = JSON.parse(reportBusyRes.stdout).injectSteps[0].systemMessage.metadata.user_markdown;
+      assert.match(reportBusyMd, /already running.*; queued another pass/);
+    } finally {
+      release();
+    }
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

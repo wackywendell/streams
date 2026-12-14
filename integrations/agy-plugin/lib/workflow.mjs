@@ -35,7 +35,7 @@ export async function runSessionStart({ conversationId, cli, lsClient, log, sign
   const session = await cli.showSession(conversationId, signal);
   if (!session) {
     try {
-      await cli.writeSessionLabel(null, signal);
+      await cli.writeSessionLabel(null, signal, undefined, { clearReportError: true });
     } catch {
       // Best-effort outside Herdr.
     }
@@ -45,7 +45,7 @@ export async function runSessionStart({ conversationId, cli, lsClient, log, sign
   const sessionKey = sessionKeyOf(session);
   const streamKey = `${session.host_id}/${session.stream_id}`;
   try {
-    await cli.writeSessionLabel(sessionKey, signal, streamKey);
+    await cli.writeSessionLabel(sessionKey, signal, streamKey, { clearReportError: true });
   } catch {
     // Best-effort outside Herdr.
   }
@@ -144,6 +144,7 @@ export async function runAgyReport({
   });
 
   let savedAny = false;
+  let createdNewStream = false;
   let catalog = await cli.context(conversationId, signal);
 
   // 1. Enrollment when no Session exists yet.
@@ -218,6 +219,7 @@ export async function runAgyReport({
         signal
       );
       streamKey = created.key;
+      createdNewStream = true;
     }
 
     const createdSession = await cli.createSession(
@@ -283,7 +285,14 @@ export async function runAgyReport({
   if (!catalog.session) return { reported: savedAny };
 
   // 3. Stream report when automatic Stream fields are editable.
-  if (catalog.stream && automaticStreamFieldNames(catalog).length > 0) {
+  // Skip when enrollment just created this Stream (it already inferred title & goal from the
+  // same evidence) or when nothing changed on the Session, unless user instructions were given.
+  const shouldUpdateStream =
+    catalog.stream &&
+    automaticStreamFieldNames(catalog).length > 0 &&
+    (!createdNewStream || Boolean(trimmedInstructions)) &&
+    (savedAny || Boolean(trimmedInstructions));
+  if (shouldUpdateStream) {
     const streamInferred = await generate(
       {
         type: "stream",

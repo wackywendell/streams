@@ -223,7 +223,7 @@ export function buildInferenceTask(request) {
     promptSections.push("--- CONVERSATION EVIDENCE ---", renderTranscriptEvidence(request.messages));
   }
   promptSections.push(
-    "Respond strictly with JSON matching the provided JSON Schema. Do not run tools or include prose."
+    "Submit your JSON answer immediately by calling the `finish` tool with arguments matching the schema (or, if no `finish` tool is available, respond strictly with raw JSON). Do not call any other tools, inspect files, or include prose."
   );
 
   return {

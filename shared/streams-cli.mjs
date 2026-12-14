@@ -458,12 +458,15 @@ export class StreamsCli {
     };
   }
 
-  async writeSessionLabel(sessionKey, signal, streamKey) {
+  async writeSessionLabel(sessionKey, signal, streamKey, { clearReportError = false } = {}) {
     const terminalId = this.env.HC_TERMINAL_ID;
     if (!terminalId) return;
     const pairs = [`streams.session=${sessionKey ?? ""}`];
     if (streamKey !== undefined) {
       pairs.push(`streams.stream=${streamKey ?? ""}`);
+    }
+    if (clearReportError) {
+      pairs.push("streams.report_error=");
     }
     const out = await this.runner("hc", ["label", terminalId, ...pairs], {
       cwd: this.cwd,
@@ -473,6 +476,27 @@ export class StreamsCli {
     if (out.code !== 0) {
       throw new StreamsCliError(
         out.stderr.trim() || `hc label ${terminalId} streams.session failed`,
+        "error"
+      );
+    }
+  }
+
+  async writeReportErrorLabel(errorText, signal) {
+    const terminalId = this.env.HC_TERMINAL_ID;
+    if (!terminalId) return;
+    let clean = "";
+    if (typeof errorText === "string" && errorText.trim()) {
+      const collapsed = errorText.replace(/\s+/g, " ").trim();
+      clean = collapsed.length > 160 ? `${collapsed.slice(0, 159)}…` : collapsed;
+    }
+    const out = await this.runner("hc", ["label", terminalId, `streams.report_error=${clean}`], {
+      cwd: this.cwd,
+      timeout: 5_000,
+      signal,
+    });
+    if (out.code !== 0) {
+      throw new StreamsCliError(
+        out.stderr.trim() || `hc label ${terminalId} streams.report_error failed`,
         "error"
       );
     }

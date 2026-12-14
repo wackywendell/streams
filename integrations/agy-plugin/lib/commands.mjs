@@ -44,12 +44,9 @@ export function parseNameArgs(rawArgs) {
 /**
  * Format a PreInvocation hook response that terminates the turn before calling the main LLM.
  *
- * Workaround for an upstream agy 1.5.25 bug in `hookcaller.go` (`utils.ScrubInternalFields`):
- * setting `systemMessage.metadata.user_markdown` causes `agy` to panic with
- * `type mismatch: cannot convert string to message` and fail open into the main LLM.
- * Once upstream fixes `systemMessage.metadata` scrubbing, switch the non-error branch to:
- *   `{ systemMessage: { systemMessage: "", metadata: { user_markdown: text } } }`
- * so command output renders inline without entering model context.
+ * Non-error command output uses `systemMessage.metadata.user_markdown` with empty
+ * `systemMessage` text so agy renders the response inline to the user without adding it to
+ * model context.
  */
 export function buildPreInvocationResponse({ text, error = false }) {
   if (error) {
@@ -59,7 +56,7 @@ export function buildPreInvocationResponse({ text, error = false }) {
     };
   }
   return {
-    injectSteps: [{ systemMessage: { systemMessage: text } }],
+    injectSteps: [{ systemMessage: { systemMessage: "", metadata: { user_markdown: text } } }],
     terminationBehavior: "terminate",
   };
 }
@@ -68,59 +65,116 @@ function titleModeLabel(field) {
   return field?.manual ? "manual" : "automatic";
 }
 
-function formatStatusEnrolled(session, stream) {
-  const lines = [];
+function formatAge(timestampMs, now = Date.now()) {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "recently";
+  const elapsedMs = Math.max(0, now - timestampMs);
+  if (elapsedMs < 1_000) return "just now";
+  const secs = Math.floor(elapsedMs / 1_000);
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+function formatReportingState(activeRun, lastRun, logPath) {
+  if (activeRun) {
+    const age = activeRun.startedAt ? ` (started ${formatAge(activeRun.startedAt)})` : "";
+    return `**Reporting:** in progress${age}`;
+  }
+  if (!lastRun) return null;
+  if (lastRun.status === "error") {
+    const age = formatAge(lastRun.at);
+    const detail = lastRun.error || "unknown error";
+    const logHint = logPath ? ` (log: \`${logPath}\`)` : "";
+    return `**Last report failed** (${age}): ${detail}${logHint}`;
+  }
+  if (lastRun.status === "skipped" && lastRun.forced) {
+    const age = formatAge(lastRun.at);
+    return `**Last report skipped** (${age}): ${lastRun.reason || "nothing to report"}`;
+  }
+  if (lastRun.status === "ok") {
+    return `**Last report:** succeeded ${formatAge(lastRun.at)}`;
+  }
+  return null;
+}
+
+function formatStatusEnrolled(session, stream, reportingLine = null) {
+  const headerLines = [];
   if (stream) {
-    lines.push(
-      `Stream: ${stream.title?.text ?? "(untitled)"} (${titleModeLabel(stream.title)}, ${stream.status}) [${streamKeyOf(stream)}]`
+    headerLines.push(
+      `**Stream:** ${stream.title?.text ?? "(untitled)"} (${titleModeLabel(stream.title)}, ${stream.status}) \`${streamKeyOf(stream)}\``
     );
     if (stream.goal?.text) {
-      lines.push(`Goal: ${stream.goal.text} (${titleModeLabel(stream.goal)})`);
+      headerLines.push(`**Goal:** ${stream.goal.text} (${titleModeLabel(stream.goal)})`);
     }
   }
-  lines.push(
-    `Session: ${session.title?.text ?? "(untitled)"} (${titleModeLabel(session.title)}, ${session.status}) [${sessionKeyOf(session)}]`
+  headerLines.push(
+    `**Session:** ${session.title?.text ?? "(untitled)"} (${titleModeLabel(session.title)}, ${session.status}) \`${sessionKeyOf(session)}\``
   );
   if (session.recap?.text) {
-    lines.push(`Recap: ${session.recap.text}`);
+    headerLines.push(`**Recap:** ${session.recap.text}`);
   }
   if (session.next?.text) {
-    lines.push(`Next: ${session.next.text}`);
+    headerLines.push(`**Next:** ${session.next.text}`);
   }
+  if (reportingLine) {
+    headerLines.push(reportingLine);
+  }
+
+  const sections = [headerLines.join("  \n")];
 
   const activeRefs = Object.entries(session.references ?? {}).filter(
     ([, ref]) => ref && ref.status !== "dropped"
   );
   if (activeRefs.length > 0) {
-    lines.push(`References (${activeRefs.length}):`);
-    for (const [key, ref] of activeRefs) {
-      lines.push(`- ${ref.name || key} (${ref.kind}, ${ref.role}, ${ref.status}): ${key}`);
-    }
+    sections.push(
+      [
+        `**References (${activeRefs.length}):**`,
+        ...activeRefs.map(
+          ([key, ref]) => `- ${ref.name || key} (${ref.kind}, ${ref.role}, ${ref.status}): ${key}`
+        ),
+      ].join("\n")
+    );
   }
 
   const artifacts = Object.entries(session.artifacts ?? {});
   if (artifacts.length > 0) {
-    lines.push(`Artifacts (${artifacts.length}):`);
-    for (const [name, meta] of artifacts) {
-      const desc = meta?.description ? ` — ${meta.description}` : "";
-      lines.push(`- ${name}${desc}`);
-    }
+    sections.push(
+      [
+        `**Artifacts (${artifacts.length}):**`,
+        ...artifacts.map(([name, meta]) => {
+          const desc = meta?.description ? ` — ${meta.description}` : "";
+          return `- ${name}${desc}`;
+        }),
+      ].join("\n")
+    );
   }
 
-  return lines.join("\n");
+  return sections.join("\n\n");
 }
 
-function formatStatusUnenrolled(conversationId, streams) {
-  const lines = [`Conversation agy/${conversationId} is not enrolled in Streams yet.`];
+function formatStatusUnenrolled(conversationId, streams, reportingLine = null) {
+  const intro = [`Conversation \`agy/${conversationId}\` is not enrolled in Streams yet.`];
+  if (reportingLine) {
+    intro.push(reportingLine);
+  }
+  const sections = [intro.join("  \n")];
   const open = (streams ?? []).filter((s) => s.status !== "done" && s.status !== "closed");
   if (open.length > 0) {
-    lines.push("", "Open local Streams:");
-    for (const item of open.slice(0, 10)) {
-      lines.push(`- ${item.title?.text ?? "(untitled)"} (${item.status}) [${streamKeyOf(item)}]`);
-    }
+    sections.push(
+      [
+        "**Open local Streams:**",
+        ...open
+          .slice(0, 10)
+          .map((item) => `- ${item.title?.text ?? "(untitled)"} (${item.status}) \`${streamKeyOf(item)}\``),
+      ].join("\n")
+    );
   }
-  lines.push("", "Run /streams:report to enroll and checkpoint this conversation.");
-  return lines.join("\n");
+  sections.push("Run `/streams:report` to enroll and checkpoint this conversation.");
+  return sections.join("\n\n");
 }
 
 async function waitForSessionIfLocked({ conversationId, cli, stateStore, signal, maxWaitMs = 2000 }) {
@@ -136,7 +190,12 @@ async function waitForSessionIfLocked({ conversationId, cli, stateStore, signal,
   return cli.showSession(conversationId, signal);
 }
 
-async function handleStatus({ conversationId, cli, signal }) {
+async function handleStatus({ conversationId, cli, stateStore, signal }) {
+  const activeRun = stateStore?.getActiveRun?.(conversationId) ?? null;
+  const lastRun = stateStore?.readMeta?.(conversationId)?.lastRun ?? null;
+  const logPath = stateStore?.logPath?.(conversationId) ?? null;
+  const reportingLine = formatReportingState(activeRun, lastRun, logPath);
+
   const session = await cli.showSession(conversationId, signal);
   if (!session) {
     let items = [];
@@ -146,11 +205,15 @@ async function handleStatus({ conversationId, cli, signal }) {
     } catch {
       // Fall back to a plain unenrolled message if catalog isn't initialized.
     }
-    return buildPreInvocationResponse({ text: formatStatusUnenrolled(conversationId, items) });
+    return buildPreInvocationResponse({
+      text: formatStatusUnenrolled(conversationId, items, reportingLine),
+    });
   }
 
   const stream = await cli.showStream(`${session.host_id}/${session.stream_id}`, signal);
-  return buildPreInvocationResponse({ text: formatStatusEnrolled(session, stream) });
+  return buildPreInvocationResponse({
+    text: formatStatusEnrolled(session, stream, reportingLine),
+  });
 }
 
 async function handleName({ conversationId, args, cli, lsClient, stateStore, signal }) {
@@ -171,10 +234,10 @@ async function handleName({ conversationId, args, cli, lsClient, stateStore, sig
   if (parsed.kind === "show") {
     const stream = await cli.showStream(streamKey, signal);
     const text = [
-      `Stream: ${stream.title?.text ?? "(untitled)"} (${titleModeLabel(stream.title)})`,
-      `Session: ${session.title?.text ?? "(untitled)"} (${titleModeLabel(session.title)})`,
+      `**Stream:** ${stream.title?.text ?? "(untitled)"} (${titleModeLabel(stream.title)})`,
+      `**Session:** ${session.title?.text ?? "(untitled)"} (${titleModeLabel(session.title)})`,
       NAME_USAGE,
-    ].join("\n");
+    ].join("  \n");
     return buildPreInvocationResponse({ text });
   }
 
@@ -245,13 +308,14 @@ async function handleName({ conversationId, args, cli, lsClient, stateStore, sig
   return buildPreInvocationResponse({ text });
 }
 
-function handleReport({ conversationId, cwd, transcriptPath, instructions, spawnWorker }) {
+function handleReport({ conversationId, cwd, transcriptPath, instructions, stateStore, spawnWorker }) {
   if (!transcriptPath) {
     return buildPreInvocationResponse({
       text: "Cannot run /streams:report: missing conversation transcript path.",
       error: true,
     });
   }
+  const activeRun = stateStore?.getActiveRun?.(conversationId) ?? null;
   const payload = {
     conversationId,
     cwd,
@@ -260,9 +324,17 @@ function handleReport({ conversationId, cwd, transcriptPath, instructions, spawn
     ...(instructions ? { instructions } : {}),
   };
   spawnWorker(payload);
-  const text = instructions
-    ? `Streams report started in background (instructions: ${instructions}).`
-    : "Streams report started in background.";
+  let text;
+  if (activeRun) {
+    const age = activeRun.startedAt ? ` (started ${formatAge(activeRun.startedAt)})` : "";
+    text = instructions
+      ? `Streams report is already running${age}; queued another pass (instructions: ${instructions}).`
+      : `Streams report is already running${age}; queued another pass.`;
+  } else {
+    text = instructions
+      ? `Streams report started in background (instructions: ${instructions}).`
+      : "Streams report started in background.";
+  }
   return buildPreInvocationResponse({ text });
 }
 
@@ -300,7 +372,7 @@ export async function handlePreInvocation({
 
   try {
     if (parsed.command === "status") {
-      return await handleStatus({ conversationId, cli, signal });
+      return await handleStatus({ conversationId, cli, stateStore, signal });
     }
     if (parsed.command === "name") {
       return await handleName({
@@ -317,6 +389,7 @@ export async function handlePreInvocation({
       cwd,
       transcriptPath,
       instructions: parsed.args,
+      stateStore,
       spawnWorker,
     });
   } catch (error) {

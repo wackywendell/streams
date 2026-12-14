@@ -184,6 +184,61 @@ test("runAgyReport enrolls into matching candidate stream, updates session/strea
     assert.ok(!cli.calls.some(([name]) => name === "createStream"));
     assert.deepEqual(syncedTitles, [["conv-1", "Agy hooks"]]);
 
+    // When session edit makes no changes (and no instructions), skip redundant stream report.
+    const noChangeTasks = [];
+    const third = await runAgyReport({
+      conversationId: "conv-1",
+      cwd: "/repo/streams",
+      transcriptPath: "/tmp/tx.jsonl",
+      cli,
+      lsClient,
+      stateStore: store,
+      readTranscript: () => ({
+        messages: [{ role: "user", text: "Add agy plugin" }, { role: "user", text: "Thanks" }],
+        userTurns: 2,
+        lastStepIndex: 4,
+      }),
+      createGenerator: () => async (req) => {
+        noChangeTasks.push(req.type);
+        return { changes: {}, reference_proposals: [] };
+      },
+    });
+    assert.equal(third.reported, false);
+    assert.deepEqual(noChangeTasks, ["session"]);
+
+    // Creating a brand-new stream skips the redundant stream pass right after enrollment.
+    const newStreamCli = makeFakeCli({ config: makeConfig() });
+    const newStreamTasks = [];
+    const createdRes = await runAgyReport({
+      conversationId: "conv-new",
+      cwd: "/repo/streams",
+      transcriptPath: "/tmp/tx.jsonl",
+      cli: newStreamCli,
+      lsClient: { available: false },
+      stateStore: store,
+      readTranscript: () => ({
+        messages: [{ role: "user", text: "Start fresh effort" }],
+        userTurns: 1,
+        lastStepIndex: 1,
+      }),
+      createGenerator: () => async (req) => {
+        newStreamTasks.push(req.type);
+        if (req.type === "enroll") {
+          return {
+            meaningful: true,
+            stream: { title: "Fresh Effort", goal: { text: "Build fresh effort", short: "Fresh effort" } },
+            session: { title: "Kickoff" },
+          };
+        }
+        return {
+          changes: { status: "active", recap: { text: "Started fresh effort.", short: "Kickoff" } },
+          reference_proposals: [],
+        };
+      },
+    });
+    assert.equal(createdRes.reported, true);
+    assert.deepEqual(newStreamTasks, ["enroll", "session"]);
+
     // Repeating with the same step index skips without calling generator again.
     const second = await runAgyReport({
       conversationId: "conv-1",
@@ -328,21 +383,30 @@ test("buildSessionReportEdit and buildStreamReportEdit protect manual fields and
   assert.equal(streamBody, null);
 });
 
-test("createAgyCliGenerator passes configured command, stream-json flags, model, STREAMS_AGY_WORKER=1, and deletes ephemeral conversation", async () => {
-  const runnerCalls = [];
-  const deleted = [];
-  const generator = createAgyCliGenerator({
+test("createAgyCliGenerator isolates cwd/HOME for gateway wrappers, retries without --effort when unsupported, and cleans up native agy conversations", async () => {
+  // 1. Gateway wrapper (aigw-openweights-agy): isolates cwd + HOME, passes --effort low, retries without --effort if rejected.
+  const gwCalls = [];
+  const gwDeleted = [];
+  let rejectEffortOnce = true;
+  const gwGenerator = createAgyCliGenerator({
     command: "aigw-openweights-agy",
     model: "gemini-4-hydrogen",
-    cwd: "/repo/work",
     parentConversationId: "parent-conv",
+    env: { HOME: "/Users/example", PATH: "/usr/bin" },
     runner: async (program, args, options) => {
-      runnerCalls.push({ program, args, options });
+      gwCalls.push({ program, args, options });
+      if (rejectEffortOnce && args.includes("--effort")) {
+        rejectEffortOnce = false;
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "model has no configurable effort levels",
+        };
+      }
       return {
         code: 0,
         stdout: [
           JSON.stringify({ event: "init", conversation_id: "ephemeral-conv" }),
-          JSON.stringify({ event: "step_update", step_type: "agent_response" }),
           JSON.stringify({
             event: "result",
             result: {
@@ -358,13 +422,13 @@ test("createAgyCliGenerator passes configured command, stream-json flags, model,
     lsClient: {
       available: true,
       async deleteConversation(id) {
-        deleted.push(id);
+        gwDeleted.push(id);
         return true;
       },
     },
   });
 
-  const out = await generator({
+  const out = await gwGenerator({
     type: "enroll",
     working_directory_name: "streams",
     catalog: { session: null, stream: null, naming: { stream: "automatic", session: "automatic" } },
@@ -372,20 +436,72 @@ test("createAgyCliGenerator passes configured command, stream-json flags, model,
   });
 
   assert.equal(out.meaningful, true);
-  assert.equal(runnerCalls.length, 1);
-  assert.equal(runnerCalls[0].program, "aigw-openweights-agy");
-  assert.ok(!runnerCalls[0].args.includes("-p"));
-  assert.equal(runnerCalls[0].args[runnerCalls[0].args.indexOf("--input-format") + 1], "stream-json");
-  assert.equal(runnerCalls[0].args[runnerCalls[0].args.indexOf("--output-format") + 1], "stream-json");
-  assert.equal(runnerCalls[0].args[runnerCalls[0].args.indexOf("--model") + 1], "gemini-4-hydrogen");
-  assert.ok(runnerCalls[0].args.includes("--disable-slash-commands"));
-  assert.ok(runnerCalls[0].args.includes("--sandbox"));
-  assert.equal(runnerCalls[0].options.env.STREAMS_AGY_WORKER, "1");
-  const stdinMsg = JSON.parse(runnerCalls[0].options.stdin.trim());
+  assert.equal(gwCalls.length, 2);
+  assert.equal(gwCalls[0].program, "aigw-openweights-agy");
+  assert.ok(!gwCalls[0].args.includes("-p"));
+  assert.equal(gwCalls[0].args[gwCalls[0].args.indexOf("--input-format") + 1], "stream-json");
+  assert.equal(gwCalls[0].args[gwCalls[0].args.indexOf("--output-format") + 1], "stream-json");
+  assert.equal(gwCalls[0].args[gwCalls[0].args.indexOf("--model") + 1], "gemini-4-hydrogen");
+  assert.equal(gwCalls[0].args[gwCalls[0].args.indexOf("--effort") + 1], "low");
+  assert.ok(gwCalls[0].args.includes("--disable-slash-commands"));
+  assert.ok(gwCalls[0].args.includes("--sandbox"));
+  assert.equal(gwCalls[0].options.env.STREAMS_AGY_WORKER, "1");
+  assert.ok(gwCalls[0].options.env.HOME && gwCalls[0].options.env.HOME !== "/Users/example");
+  assert.notEqual(gwCalls[0].options.cwd, "/repo/work");
+  // Retry dropped --effort, and subsequent call remembers effortSupported=false.
+  assert.ok(!gwCalls[1].args.includes("--effort"));
+  // Isolated HOME cleans up on disk without touching parent LS.
+  assert.deepEqual(gwDeleted, []);
+  const stdinMsg = JSON.parse(gwCalls[0].options.stdin.trim());
   assert.equal(stdinMsg.event, "user");
-  assert.equal(typeof stdinMsg.message?.content, "string");
   assert.ok(stdinMsg.message.content.includes("Add agy config"));
-  assert.deepEqual(deleted, ["ephemeral-conv"]);
+  assert.ok(stdinMsg.message.content.includes("finish"));
+
+  // 2. Native agy: isolates cwd, keeps HOME intact, deletes via LS and falls back to `conversations clean`.
+  const nativeCalls = [];
+  const nativeGenerator = createAgyCliGenerator({
+    command: "agy",
+    model: null,
+    parentConversationId: "parent-conv",
+    env: { HOME: "/Users/example", PATH: "/usr/bin" },
+    runner: async (program, args, options) => {
+      nativeCalls.push({ program, args, options });
+      if (args[0] === "conversations") {
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          event: "result",
+          result: {
+            conversation_id: "ephemeral-native",
+            status: "SUCCESS",
+            response: "```json\n{\"changes\":{}}\n```",
+          },
+        }),
+        stderr: "",
+      };
+    },
+    lsClient: {
+      available: true,
+      async deleteConversation() {
+        throw new Error("parent LS exited");
+      },
+    },
+  });
+
+  const nativeOut = await nativeGenerator({
+    type: "stream",
+    catalog: {
+      stream: { id: "st-1", title: { text: "S", manual: false }, goal: null },
+      session: null,
+      naming: { stream: "automatic", session: "automatic" },
+    },
+    messages: [],
+  });
+  assert.deepEqual(nativeOut, { changes: {} });
+  assert.equal(nativeCalls[0].options.env.HOME, undefined);
+  assert.deepEqual(nativeCalls[1].args, ["conversations", "clean", "--yes", "ephemeral-native"]);
 });
 
 test("ConversationStateStore coalesces concurrent workers via pending marker", () => {
