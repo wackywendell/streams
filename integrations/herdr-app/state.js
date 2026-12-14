@@ -1337,6 +1337,37 @@ export class StreamsCoordinator {
     });
   }
 
+  async _relabelLiveSessionStream({
+    sessionKey,
+    targetStreamKey,
+    live = null,
+    terminalList = [],
+    panes = [],
+    agents = [],
+  }) {
+    const liveTermAddress =
+      live?.paneBySession?.get?.(sessionKey)?.terminal ??
+      findLivePaneForSession({ sessionKey, panes, terminalList, agents })?.terminal ??
+      null;
+    if (!liveTermAddress) {
+      this.actionError = null;
+      return;
+    }
+    const labelOut = await this.runExec(this.hcBin, [
+      "label",
+      liveTermAddress,
+      `${LABEL_STREAM}=${targetStreamKey}`,
+    ]);
+    if (labelOut.code !== 0) {
+      const err = extractCliError(labelOut, "could not update terminal label");
+      this.reportActionError("Moved Session, label unchanged", err.message, {
+        level: "warning",
+      });
+    } else {
+      this.actionError = null;
+    }
+  }
+
   async moveSessionToStream({
     sessionKey,
     sourceStreamKey = null,
@@ -1352,7 +1383,7 @@ export class StreamsCoordinator {
       return { ok: false, error: msg };
     }
     if (sourceStreamKey && targetStreamKey === sourceStreamKey) {
-      return { ok: true };
+      return { ok: true, streamKey: targetStreamKey };
     }
     const sessHost = recordHostId(sessionKey);
     const targetHost = recordHostId(targetStreamKey);
@@ -1380,27 +1411,14 @@ export class StreamsCoordinator {
         return { ok: false, error: err.message };
       }
 
-      const liveTermAddress =
-        live?.paneBySession?.get?.(sessionKey)?.terminal ??
-        findLivePaneForSession({ sessionKey, panes, terminalList, agents })?.terminal ??
-        null;
-      if (liveTermAddress) {
-        const labelOut = await this.runExec(this.hcBin, [
-          "label",
-          liveTermAddress,
-          `${LABEL_STREAM}=${targetStreamKey}`,
-        ]);
-        if (labelOut.code !== 0) {
-          const err = extractCliError(labelOut, "could not update terminal label");
-          this.reportActionError("Moved Session, label unchanged", err.message, {
-            level: "warning",
-          });
-        } else {
-          this.actionError = null;
-        }
-      } else {
-        this.actionError = null;
-      }
+      await this._relabelLiveSessionStream({
+        sessionKey,
+        targetStreamKey,
+        live,
+        terminalList,
+        panes,
+        agents,
+      });
 
       this.lastCompletedKey = null;
       await this.refreshAfterMutation({
@@ -1410,7 +1428,93 @@ export class StreamsCoordinator {
           sourceStreamKey && sourceStreamKey !== targetStreamKey ? [sourceStreamKey] : [],
         machine: target.machine,
       });
-      return { ok: true };
+      return { ok: true, streamKey: targetStreamKey };
+    });
+  }
+
+  async createStreamAndMoveSession({
+    sessionKey,
+    sourceStreamKey = null,
+    title,
+    live = null,
+    terminalList = [],
+    panes = [],
+    agents = [],
+  } = {}) {
+    const trimmed = typeof title === "string" ? title.trim() : "";
+    if (!sessionKey || !trimmed) {
+      const msg = !sessionKey ? "missing Session key" : "Stream title cannot be empty.";
+      this.reportActionError("Could not create Stream", msg);
+      return { ok: false, error: msg };
+    }
+
+    return this._withPending(`move:${sessionKey}`, true, async () => {
+      const target = await this.ensureWriteMachineForKey(sessionKey);
+      if (!target.ok) {
+        this.reportActionError("Could not create Stream", target.error);
+        return { ok: false, error: target.error };
+      }
+
+      const createOut = await this.runExec(
+        this.streamsBinFor(target.machine),
+        ["stream", "create", "--title", trimmed, "--json"],
+        { on: target.machine }
+      );
+      if (createOut.code !== 0) {
+        const err = extractCliError(createOut, "could not create Stream");
+        this.reportActionError("Could not create Stream", err.message);
+        return { ok: false, error: err.message };
+      }
+
+      const parsed = parseJsonSafe(createOut.stdout);
+      const created = normalizeStream(parsed);
+      if (!created?.key) {
+        const msg = "stream create returned invalid JSON";
+        this.reportActionError("Could not create Stream", msg);
+        return { ok: false, error: msg };
+      }
+
+      this._upsertStream(created, { detail: false, machine: target.machine });
+      for (const scope of ["local", "all"]) {
+        const bucket = this._getListEntry(target.machine, scope);
+        if (bucket.loaded && !bucket.keys.includes(created.key)) {
+          bucket.keys = [created.key, ...bucket.keys];
+        }
+      }
+
+      const moveOut = await this.runExec(
+        this.streamsBinFor(target.machine),
+        ["session", "edit", sessionKey, "--stream", created.key],
+        { on: target.machine }
+      );
+      if (moveOut.code !== 0) {
+        const err = extractCliError(moveOut, "could not move Session to new Stream");
+        this.reportActionError("Created Stream, could not move Session", err.message);
+        await this.refreshAfterMutation({
+          streamKey: created.key,
+          machine: target.machine,
+        });
+        return { ok: false, error: err.message, streamKey: created.key };
+      }
+
+      await this._relabelLiveSessionStream({
+        sessionKey,
+        targetStreamKey: created.key,
+        live,
+        terminalList,
+        panes,
+        agents,
+      });
+
+      this.lastCompletedKey = null;
+      await this.refreshAfterMutation({
+        sessionKey,
+        streamKey: created.key,
+        extraStreamKeys:
+          sourceStreamKey && sourceStreamKey !== created.key ? [sourceStreamKey] : [],
+        machine: target.machine,
+      });
+      return { ok: true, streamKey: created.key };
     });
   }
 

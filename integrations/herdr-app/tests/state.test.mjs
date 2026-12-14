@@ -41,6 +41,9 @@ import {
   findLivePaneForSession,
   sessionForFramePane,
   buildMoveCandidates,
+  foldersDiffer,
+  resolveStreamSpaceMap,
+  resolveSessionSpaceStatus,
   statusToTerminalMark,
   buildSharedTerminalMarks,
   groupStreamSessions,
@@ -4939,5 +4942,198 @@ test("Space & Tab naming sync obeys docs/name-ownership.md (all single-Stream Sp
   );
   assert.equal(Object.hasOwn(createPayload, "name"), false);
   assert.equal(Object.hasOwn(createPayload, "tab"), false);
+});
+
+test("resolveStreamSpaceMap, resolveSessionSpaceStatus, foldersDiffer, and Space-aware buildMoveCandidates", () => {
+  assert.equal(foldersDiffer("/a/repo", "/a/repo"), false);
+  assert.equal(foldersDiffer("/a/repo", "/a/repo/sub"), false);
+  assert.equal(foldersDiffer("/a/repo/", "/a/repo"), false);
+  assert.equal(foldersDiffer("/a/repo", "/a/other"), true);
+  assert.equal(foldersDiffer(null, "/a/repo"), false);
+
+  const sA1 = normalizeSession(makeSessionJson({ id: "sa1", stream_id: "stA", title: "A1", directory: { path: "/w/repo-a" } }));
+  const sB1 = normalizeSession(makeSessionJson({ id: "sb1", stream_id: "stB", title: "B1", directory: { path: "/w/repo-a" } }));
+  const sB2 = normalizeSession(makeSessionJson({ id: "sb2", stream_id: "stB", title: "B2", directory: { path: "/w/repo-b" } }));
+  const sC1 = normalizeSession(makeSessionJson({ id: "sc1", stream_id: "stC", title: "C1", directory: { path: "/w/repo-a" } }));
+  const sessions = new Map([
+    [sA1.key, sA1],
+    [sB1.key, sB1],
+    [sB2.key, sB2],
+    [sC1.key, sC1],
+  ]);
+
+  // spA holds sA1 (stA) + stranded sB1 (stB) + sC1 (stC); spB is dedicated to stB in a different folder.
+  const spaces = [
+    { id: "spA", name: "Stream Alpha", folder: "/w/repo-a", machine: null, tabs: [{ id: "tbA1" }, { id: "tbB1" }, { id: "tbC1" }] },
+    { id: "spB", name: "wt-beta", folder: "/w/repo-b", machine: null, tabs: [{ id: "tbB2" }] },
+  ];
+  const panes = [
+    { pane: "pA1", tab: "tbA1", terminal: "tA1", cwd: "/w/repo-a", program: { key: "pi", agent: true } },
+    { pane: "pB1", tab: "tbB1", terminal: "tB1", cwd: "/w/repo-a", program: { key: "pi", agent: true } },
+    { pane: "pC1", tab: "tbC1", terminal: "tC1", cwd: "/w/repo-a", program: { key: "pi", agent: true } },
+    { pane: "pB2", tab: "tbB2", terminal: "tB2", cwd: "/w/repo-b", program: { key: "pi", agent: true } },
+  ];
+  const terminalList = [
+    { address: "tA1", state: "live", labels: { [LABEL_SESSION]: sA1.key, [LABEL_STREAM]: "h1/stA" } },
+    { address: "tB1", state: "live", labels: { [LABEL_SESSION]: sB1.key, [LABEL_STREAM]: "h1/stB" } },
+    { address: "tC1", state: "live", labels: { [LABEL_SESSION]: sC1.key, [LABEL_STREAM]: "h1/stC" } },
+    { address: "tB2", state: "live", labels: { [LABEL_SESSION]: sB2.key, [LABEL_STREAM]: "h1/stB" } },
+  ];
+
+  const { spaceByStream } = resolveStreamSpaceMap({ spaces, panes, terminalList, sessions });
+  // stB prefers single-Stream spB over multi-Stream spA.
+  assert.equal(spaceByStream.get("h1/stB")?.id, "spB");
+  assert.equal(spaceByStream.get("h1/stB")?.name, "wt-beta");
+  assert.equal(spaceByStream.get("h1/stA")?.id, "spA");
+  assert.equal(spaceByStream.get("h1/stA")?.isShared, true);
+
+  // sB1 in spA while stB lives in spB -> other-space with foldersDiffer=true.
+  const b1Status = resolveSessionSpaceStatus({
+    sessionKey: sB1.key,
+    streamKey: "h1/stB",
+    spaces,
+    panes,
+    terminalList,
+    sessions,
+  });
+  assert.equal(b1Status?.kind, "other-space");
+  assert.equal(b1Status?.currentSpace.id, "spA");
+  assert.equal(b1Status?.targetSpace.id, "spB");
+  assert.equal(b1Status?.foldersDiffer, true);
+
+  // sB2 in spB (dedicated primary Space for stB) -> null even while sB1 is stranded in spA!
+  const cleanStatus = resolveSessionSpaceStatus({
+    sessionKey: sB2.key,
+    streamKey: "h1/stB",
+    spaces,
+    panes,
+    terminalList,
+    sessions,
+  });
+  assert.equal(cleanStatus, null);
+
+  // sC1 shares spA with stA & stB and has no other Space -> shared-space.
+  const c1Status = resolveSessionSpaceStatus({
+    sessionKey: sC1.key,
+    streamKey: "h1/stC",
+    spaces,
+    panes,
+    terminalList,
+    sessions,
+  });
+  assert.equal(c1Status?.kind, "shared-space");
+  assert.equal(c1Status?.otherStreamCount, 2);
+
+  // buildMoveCandidates annotates space, isSameSpace, foldersDiffer, and matches Space name in query.
+  const candidates = buildMoveCandidates({
+    sourceStreamKey: "h1/stA",
+    hostId: "h1",
+    streams: [
+      normalizeStream(makeStreamJson({ id: "stA", title: "Stream Alpha" })),
+      normalizeStream(makeStreamJson({ id: "stB", title: "Stream Beta" })),
+      normalizeStream(makeStreamJson({ id: "stC", title: "Stream Gamma" })),
+    ],
+    openCounts: new Map([["h1/stB", 2], ["h1/stC", 1]]),
+    spaceByStream,
+    currentSpaceId: "spA",
+    sessionDirectory: "/w/repo-a",
+    query: "",
+  });
+  const candB = candidates.find((c) => c.stream.key === "h1/stB");
+  const candC = candidates.find((c) => c.stream.key === "h1/stC");
+  assert.equal(candB?.space?.id, "spB");
+  assert.equal(candB?.isSameSpace, false);
+  assert.equal(candB?.foldersDiffer, true);
+  assert.equal(candC?.space?.id, "spA");
+  assert.equal(candC?.isSameSpace, true);
+  assert.equal(candC?.foldersDiffer, false);
+
+  // Query matches Space name ("wt-beta") even when Stream title doesn't contain it.
+  const bySpaceQuery = buildMoveCandidates({
+    sourceStreamKey: "h1/stA",
+    hostId: "h1",
+    streams: [
+      normalizeStream(makeStreamJson({ id: "stB", title: "Stream Beta" })),
+      normalizeStream(makeStreamJson({ id: "stC", title: "Stream Gamma" })),
+    ],
+    spaceByStream,
+    query: "wt-beta",
+  });
+  assert.deepEqual(bySpaceQuery.map((c) => c.stream.key), ["h1/stB"]);
+});
+
+test("createStreamAndMoveSession creates Stream on owning host, moves Session, relabels live terminal, and updates lists", async () => {
+  const s1 = makeSessionJson({ id: "s1", stream_id: "st1", title: "Split out work", status: "active" });
+  const st1 = makeStreamJson({ id: "st1", title: "Original", sessions: [s1] });
+  const createdSt = makeStreamJson({ id: "st-new", title: "Tab management", sessions: [] });
+
+  const calls = [];
+  const streamsMap = { [st1.key]: st1 };
+  const sessionsMap = { [s1.key]: s1 };
+
+  const coord = new StreamsCoordinator({
+    exec: async (bin, args, opts = {}) => {
+      calls.push({ bin, args, on: opts.on ?? null });
+      if (bin === "streams" && args[0] === "stream" && args[1] === "create") {
+        streamsMap[createdSt.key] = { ...createdSt, sessions: [] };
+        return { code: 0, stdout: JSON.stringify(createdSt), stderr: "" };
+      }
+      if (bin === "streams" && args[0] === "session" && args[1] === "edit") {
+        const targetKey = args[4];
+        const moved = { ...sessionsMap[s1.key], stream: targetKey, stream_id: "st-new" };
+        sessionsMap[s1.key] = moved;
+        streamsMap[st1.key] = { ...st1, sessions: [], total_sessions: 0, active_sessions: 0 };
+        streamsMap[targetKey] = { ...createdSt, sessions: [moved], total_sessions: 1, active_sessions: 1 };
+        return { code: 0, stdout: JSON.stringify(moved), stderr: "" };
+      }
+      if (bin === "streams" && args[0] === "session" && args[1] === "show") {
+        return { code: 0, stdout: JSON.stringify(sessionsMap[args[2]]), stderr: "" };
+      }
+      if (bin === "streams" && args[0] === "stream" && args[1] === "show") {
+        return { code: 0, stdout: JSON.stringify(streamsMap[args[2]]), stderr: "" };
+      }
+      if (bin === "hc" && args[0] === "label") {
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    },
+  });
+  coord.recordHostMachine("h1", null);
+  coord.sessions.set(s1.key, normalizeSession(s1));
+  coord.streams.set(st1.key, normalizeStream(st1));
+  const localBucket = coord._getListEntry(null, "local");
+  localBucket.keys = [st1.key];
+  localBucket.loaded = true;
+
+  const res = await coord.createStreamAndMoveSession({
+    sessionKey: s1.key,
+    sourceStreamKey: st1.key,
+    title: "  Tab management  ",
+    panes: [{ pane: "p1", tab: "tb1", terminal: "t1", program: { key: "pi", agent: true } }],
+    terminalList: [{ address: "t1", state: "live", labels: { [LABEL_SESSION]: s1.key, [LABEL_STREAM]: st1.key } }],
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.streamKey, createdSt.key);
+  assert.equal(coord.sessions.get(s1.key)?.stream, createdSt.key);
+  assert.equal(coord.streams.get(createdSt.key)?.title, "Tab management");
+  assert.ok(localBucket.keys.includes(createdSt.key), "new Stream should be added to loaded local list");
+  assert.ok(
+    calls.some((c) => c.bin === "streams" && c.args[0] === "stream" && c.args[1] === "create" && c.args[3] === "Tab management")
+  );
+  assert.ok(
+    calls.some((c) => c.bin === "streams" && c.args[0] === "session" && c.args[1] === "edit" && c.args[4] === createdSt.key)
+  );
+  assert.ok(
+    calls.some((c) => c.bin === "hc" && c.args[0] === "label" && c.args[1] === "t1" && c.args[2] === `${LABEL_STREAM}=${createdSt.key}`)
+  );
+
+  // Empty title rejected without calling CLI.
+  const emptyRes = await coord.createStreamAndMoveSession({
+    sessionKey: s1.key,
+    sourceStreamKey: createdSt.key,
+    title: "   ",
+  });
+  assert.equal(emptyRes.ok, false);
 });
 

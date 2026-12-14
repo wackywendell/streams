@@ -3,9 +3,16 @@
 
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Popover, Input } from "gpui-base";
-import { recordHostId, indexLive, buildMoveCandidates } from "./state.js";
-import { coordinator, collectSnapshot } from "./runtime.js";
+import {
+  recordHostId,
+  indexLive,
+  buildMoveCandidates,
+  resolveStreamSpaceMap,
+} from "./state.js";
+import { coordinator, collectSnapshot, folder } from "./runtime.js";
 import { statusStyle } from "./ui.js";
+
+export const CREATE_STREAM_OPTION_KEY = "__create_new_stream__";
 
 export function setInteraction(view, next, cx) {
   view.interaction = next;
@@ -16,25 +23,31 @@ export function isMenuOpen(view, id) {
   return view.interaction?.kind === "menu" && view.interaction.id === id;
 }
 
-export function openMoveMenu(view, { sessionKey, sourceStreamKey, sessionTitle = "" }, cx) {
+export function openMoveMenu(
+  view,
+  { sessionKey, sourceStreamKey, sessionTitle = "" },
+  cx,
+  { notify = true } = {}
+) {
   if (!sessionKey || !view.moveSearchInput) return;
   const owner = coordinator.resolveReadMachineForKey(sessionKey);
   const machine = owner.unavailable ? null : owner.machine ?? null;
   const hostId = recordHostId(sessionKey) ?? recordHostId(sourceStreamKey);
   view.moveSearchInput.set_value("");
-  setInteraction(
-    view,
-    {
-      kind: "move",
-      sessionKey,
-      sourceStreamKey,
-      sessionTitle,
-      machine,
-      hostId,
-      selectedStreamKey: null,
-    },
-    cx
-  );
+  const nextInteraction = {
+    kind: "move",
+    sessionKey,
+    sourceStreamKey,
+    sessionTitle,
+    machine,
+    hostId,
+    selectedStreamKey: null,
+  };
+  if (notify) {
+    setInteraction(view, nextInteraction, cx);
+  } else {
+    view.interaction = nextInteraction;
+  }
   view.moveSearchInput.focus();
   if (cx?.spawn) {
     cx.spawn(async (asyncCx) => {
@@ -67,13 +80,48 @@ export function moveCandidates(view, state, snap) {
     staleSessionKeys: coordinator.staleSessionKeys,
     lastFocusedStreamBySpace: coordinator.lastFocusedStreamBySpace,
   });
+  const { tabToSpace, spaceByStream } = resolveStreamSpaceMap({
+    spaces: snap?.allSpaces ?? snap?.spaces ?? [],
+    panes: snap?.panes ?? [],
+    terminalList: snap?.terminalList ?? [],
+    agents: snap?.agents ?? [],
+    sessions: coordinator.sessions,
+    spaceBindings: coordinator.spaceBindings,
+    targetMachine: state.machine,
+  });
+  const liveMatch = live.paneBySession.get(state.sessionKey) ?? null;
+  const livePaneObj = liveMatch
+    ? (snap?.panes ?? []).find((p) => p?.pane === liveMatch.pane) ?? null
+    : null;
+  const currentSpaceId = liveMatch?.tab ? tabToSpace.get(liveMatch.tab) ?? null : null;
+  const sessionDirectory =
+    livePaneObj?.cwd ?? coordinator.sessions.get(state.sessionKey)?.directory ?? null;
   return buildMoveCandidates({
     sourceStreamKey: state.sourceStreamKey,
     hostId: state.hostId,
     streams: Array.from(byKey.values()),
     openCounts: live.openCountByStream,
+    spaceByStream,
+    currentSpaceId,
+    sessionDirectory,
     query: view.moveSearchInput?.value?.() ?? "",
   });
+}
+
+function buildMoveOptions(candidates, queryText) {
+  const options = candidates.map((candidate) => ({
+    kind: "existing",
+    key: candidate.stream.key,
+    candidate,
+  }));
+  if (queryText.length > 0) {
+    options.push({
+      kind: "create",
+      key: CREATE_STREAM_OPTION_KEY,
+      title: queryText,
+    });
+  }
+  return options;
 }
 
 export function commitMove(view, cx, explicitTargetKey = null) {
@@ -81,13 +129,16 @@ export function commitMove(view, cx, explicitTargetKey = null) {
   const state = view.interaction;
   const snap = collectSnapshot();
   const candidates = moveCandidates(view, state, snap);
+  const queryText = (view.moveSearchInput?.value?.() ?? "").trim();
+  const options = buildMoveOptions(candidates, queryText);
+  if (options.length === 0) return;
+
   const chosenKey =
     explicitTargetKey ??
-    (state.selectedStreamKey && candidates.some((c) => c.stream.key === state.selectedStreamKey)
+    (state.selectedStreamKey && options.some((o) => o.key === state.selectedStreamKey)
       ? state.selectedStreamKey
-      : null);
-  if (!chosenKey) return;
-  const chosen = candidates.find((c) => c.stream.key === chosenKey);
+      : options[0].key);
+  const chosen = options.find((o) => o.key === chosenKey);
   if (!chosen) return;
 
   const live = indexLive(snap, {
@@ -99,38 +150,53 @@ export function commitMove(view, cx, explicitTargetKey = null) {
   if (!cx?.spawn) return;
   cx.spawn(async (asyncCx) => {
     try {
-      await coordinator.moveSessionToStream({
-        sessionKey: state.sessionKey,
-        sourceStreamKey: state.sourceStreamKey,
-        targetStreamKey: chosen.stream.key,
-        live,
-        terminalList: snap.terminalList,
-        panes: snap.panes,
-        agents: snap.agents,
-      });
+      if (chosen.kind === "create") {
+        await coordinator.createStreamAndMoveSession({
+          sessionKey: state.sessionKey,
+          sourceStreamKey: state.sourceStreamKey,
+          title: chosen.title,
+          live,
+          terminalList: snap.terminalList,
+          panes: snap.panes,
+          agents: snap.agents,
+        });
+      } else {
+        await coordinator.moveSessionToStream({
+          sessionKey: state.sessionKey,
+          sourceStreamKey: state.sourceStreamKey,
+          targetStreamKey: chosen.key,
+          live,
+          terminalList: snap.terminalList,
+          panes: snap.panes,
+          agents: snap.agents,
+        });
+      }
     } finally {
       asyncCx.notify();
     }
   });
 }
 
-export function renderMovePopover(view, { id, trigger, snap, t }) {
+export function renderMovePopover(view, { id, trigger, snap, t, anchor = "top_right" }) {
   if (view.interaction?.kind !== "move") return trigger;
   const state = view.interaction;
   const candidates = moveCandidates(view, state, snap);
   const bucket = coordinator.getStreamList(state.machine, "local");
   const isLoadingStreams = !bucket.loaded && !bucket.error && candidates.length === 0;
   const queryText = (view.moveSearchInput?.value?.() ?? "").trim();
+  const options = buildMoveOptions(candidates, queryText);
 
-  if (state.selectedStreamKey === null && candidates.length > 0) {
-    state.selectedStreamKey = candidates[0].stream.key;
+  let selectedIdx = options.findIndex((o) => o.key === state.selectedStreamKey);
+  if (selectedIdx < 0 && options.length > 0) {
+    selectedIdx = 0;
+    state.selectedStreamKey = options[0].key;
   }
-  const selectedIdx = candidates.findIndex((c) => c.stream.key === state.selectedStreamKey);
-  const effectiveCandidate = selectedIdx >= 0 ? candidates[selectedIdx] : null;
+  const effectiveOption = selectedIdx >= 0 ? options[selectedIdx] : null;
+  const confirmLabel = effectiveOption?.kind === "create" ? "Create & Move" : "Move";
 
   const panel = v_flex()
     .id(`${id}-panel`)
-    .w(260)
+    .w(285)
     .p(8)
     .gap(6)
     .rounded(6)
@@ -149,28 +215,28 @@ export function renderMovePopover(view, { id, trigger, snap, t }) {
         closeMoveMenu(view, keyCx);
         return;
       }
-      if ((k === "down" || k === "arrowdown") && candidates.length > 0) {
+      if ((k === "down" || k === "arrowdown") && options.length > 0) {
         keyCx.stop_propagation();
-        const next = selectedIdx < 0 ? 0 : (selectedIdx + 1) % candidates.length;
+        const next = selectedIdx < 0 ? 0 : (selectedIdx + 1) % options.length;
         setInteraction(
           view,
           {
             ...state,
-            selectedStreamKey: candidates[next].stream.key,
+            selectedStreamKey: options[next].key,
           },
           keyCx
         );
         return;
       }
-      if ((k === "up" || k === "arrowup") && candidates.length > 0) {
+      if ((k === "up" || k === "arrowup") && options.length > 0) {
         keyCx.stop_propagation();
         const next =
-          selectedIdx <= 0 ? candidates.length - 1 : (selectedIdx - 1) % candidates.length;
+          selectedIdx <= 0 ? options.length - 1 : (selectedIdx - 1) % options.length;
         setInteraction(
           view,
           {
             ...state,
-            selectedStreamKey: candidates[next].stream.key,
+            selectedStreamKey: options[next].key,
           },
           keyCx
         );
@@ -229,18 +295,18 @@ export function renderMovePopover(view, { id, trigger, snap, t }) {
     .child(
       v_flex()
         .id(`${id}-list`)
-        .max_h(180)
+        .max_h(210)
         .overflow_y_scrollbar()
         .rounded(4)
         .border(1)
         .border_color(t.border)
         .bg(t.background)
-        .when(isLoadingStreams, (el) =>
+        .when(isLoadingStreams && options.length === 0, (el) =>
           el.child(
             div().p(8).text_size(11.5).text_color(t.dim).child("Loading streams…")
           )
         )
-        .when(!isLoadingStreams && candidates.length === 0, (el) =>
+        .when(!isLoadingStreams && options.length === 0, (el) =>
           el.child(
             div()
               .p(8)
@@ -249,63 +315,61 @@ export function renderMovePopover(view, { id, trigger, snap, t }) {
               .child(
                 bucket.error
                   ? "Stream list unavailable."
-                  : queryText
-                    ? "No matching streams on this host."
-                    : "No other streams on this host."
+                  : "No other streams on this host. Type a title to create one."
               )
           )
         )
-        .when(candidates.length > 0, (el) =>
+        .when(options.length > 0, (el) =>
           el.children(
-            candidates.map((cand, idx) => {
+            options.map((opt, idx) => {
               const isSelected = idx === selectedIdx;
-              const stStyle = statusStyle(cand.stream.status, t);
-              return h_flex()
-                .id(`${id}-cand-${idx}`)
-                .px(8)
-                .py(5)
-                .gap(6)
-                .items_center()
-                .cursor_pointer()
-                .when(idx > 0, (r) => r.border_t(1).border_color(t.border))
-                .when(isSelected, (r) => r.bg(t.selected))
-                .hover((s) => s.bg(t.hover))
-                .on_mouse_down("left", (ev, downCx) => {
-                  downCx.stop_propagation();
-                  if (ev.click_count === 2) {
-                    commitMove(view, downCx, cand.stream.key);
-                    return;
-                  }
-                  if (state.selectedStreamKey !== cand.stream.key) {
-                    setInteraction(
-                      view,
-                      {
-                        ...state,
-                        selectedStreamKey: cand.stream.key,
-                      },
-                      downCx
-                    );
-                  }
-                })
-                .child(
-                  div()
-                    .flex_none()
-                    .text_size(9)
-                    .text_color(stStyle.color)
-                    .child(stStyle.symbol)
-                )
-                .child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .text_size(11.5)
-                    .when(isSelected, (elTitle) => elTitle.font_medium())
-                    .text_color(cand.isArchived ? t.muted : t.foreground)
-                    .child(cand.stream.title)
-                )
-                .when(cand.openCount > 0, (r) =>
-                  r.child(
+              if (opt.kind === "create") {
+                return h_flex()
+                  .id(`${id}-create`)
+                  .px(8)
+                  .py(6)
+                  .gap(6)
+                  .items_center()
+                  .cursor_pointer()
+                  .when(idx > 0, (r) => r.border_t(1).border_color(t.border))
+                  .when(isSelected, (r) => r.bg(t.selected))
+                  .hover((s) => s.bg(t.hover))
+                  .on_mouse_down("left", (ev, downCx) => {
+                    downCx.stop_propagation();
+                    if (ev.click_count === 2) {
+                      commitMove(view, downCx, opt.key);
+                      return;
+                    }
+                    if (state.selectedStreamKey !== opt.key) {
+                      setInteraction(
+                        view,
+                        {
+                          ...state,
+                          selectedStreamKey: opt.key,
+                        },
+                        downCx
+                      );
+                    }
+                  })
+                  .child(
+                    div()
+                      .flex_none()
+                      .font_semibold()
+                      .text_size(12)
+                      .text_color(t.accent)
+                      .child("+")
+                  )
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(11.5)
+                      .font_medium()
+                      .text_color(t.accent)
+                      .child(`Create "${opt.title}"`)
+                  )
+                  .child(
                     div()
                       .flex_none()
                       .px(4)
@@ -314,7 +378,117 @@ export function renderMovePopover(view, { id, trigger, snap, t }) {
                       .bg(t.raised)
                       .text_size(10)
                       .text_color(t.dim)
-                      .child(`${cand.openCount} open`)
+                      .child("new stream")
+                  );
+              }
+
+              const cand = opt.candidate;
+              const stStyle = statusStyle(cand.stream.status, t);
+              const badgeText = cand.isSameSpace
+                ? "same space"
+                : cand.openCount > 0
+                  ? `${cand.openCount} open`
+                  : cand.space
+                    ? "space open"
+                    : null;
+              const spaceName = cand.space?.name?.trim() ?? "";
+              const showSpaceName =
+                Boolean(spaceName) &&
+                spaceName.toLowerCase() !== (cand.stream.title ?? "").trim().toLowerCase();
+              const shortSpaceFolder =
+                cand.foldersDiffer && cand.space?.folder
+                  ? folder(cand.space.folder, state.machine)
+                  : "";
+              const hasSecondLine = showSpaceName || Boolean(shortSpaceFolder);
+
+              return v_flex()
+                .id(`${id}-cand-${idx}`)
+                .px(8)
+                .py(5)
+                .gap(2)
+                .cursor_pointer()
+                .when(idx > 0, (r) => r.border_t(1).border_color(t.border))
+                .when(isSelected, (r) => r.bg(t.selected))
+                .hover((s) => s.bg(t.hover))
+                .on_mouse_down("left", (ev, downCx) => {
+                  downCx.stop_propagation();
+                  if (ev.click_count === 2) {
+                    commitMove(view, downCx, opt.key);
+                    return;
+                  }
+                  if (state.selectedStreamKey !== opt.key) {
+                    setInteraction(
+                      view,
+                      {
+                        ...state,
+                        selectedStreamKey: opt.key,
+                      },
+                      downCx
+                    );
+                  }
+                })
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .child(
+                      div()
+                        .flex_none()
+                        .text_size(9)
+                        .text_color(stStyle.color)
+                        .child(stStyle.symbol)
+                    )
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .text_size(11.5)
+                        .when(isSelected, (elTitle) => elTitle.font_medium())
+                        .text_color(cand.isArchived ? t.muted : t.foreground)
+                        .child(cand.stream.title)
+                    )
+                    .when(Boolean(badgeText), (r) =>
+                      r.child(
+                        div()
+                          .flex_none()
+                          .px(4)
+                          .py(1)
+                          .rounded(3)
+                          .bg(t.raised)
+                          .text_size(10)
+                          .text_color(cand.isSameSpace ? t.accent : t.dim)
+                          .child(badgeText)
+                      )
+                    )
+                )
+                .when(hasSecondLine, (row) =>
+                  row.child(
+                    h_flex()
+                      .pl(15)
+                      .gap(6)
+                      .items_center()
+                      .when(showSpaceName, (meta) =>
+                        meta.child(
+                          div()
+                            .flex_none()
+                            .text_size(10)
+                            .text_color(t.dim)
+                            .child(`Space: ${spaceName}`)
+                        )
+                      )
+                      .when(Boolean(shortSpaceFolder), (meta) =>
+                        meta.child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(10)
+                            .text_color(t.working)
+                            .tooltip(`Target space folder: ${cand.space.folder}`)
+                            .child(`Different folder · ${shortSpaceFolder}`)
+                        )
+                      )
                   )
                 );
             })
@@ -325,44 +499,59 @@ export function renderMovePopover(view, { id, trigger, snap, t }) {
       h_flex()
         .pt(2)
         .gap(6)
-        .justify_end()
+        .justify_between()
         .items_center()
         .child(
           div()
-            .id(`${id}-cancel`)
-            .px(8)
-            .py(3)
-            .rounded(4)
-            .cursor_pointer()
-            .text_size(11.5)
-            .text_color(t.muted)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, clickCx) => {
-              clickCx.stop_propagation();
-              closeMoveMenu(view, clickCx);
-            })
-            .child("Cancel")
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(10)
+            .text_color(t.dim)
+            .child(queryText ? "" : "Type to filter or create")
         )
         .child(
-          div()
-            .id(`${id}-confirm`)
-            .px(10)
-            .py(3)
-            .rounded(4)
-            .font_medium()
-            .text_size(11.5)
-            .bg(effectiveCandidate ? t.accent : t.raised)
-            .text_color(effectiveCandidate ? t.background : t.dim)
-            .when(Boolean(effectiveCandidate), (btn) =>
-              btn
+          h_flex()
+            .flex_none()
+            .gap(6)
+            .items_center()
+            .child(
+              div()
+                .id(`${id}-cancel`)
+                .px(8)
+                .py(3)
+                .rounded(4)
                 .cursor_pointer()
-                .hover((s) => s.opacity(0.9))
+                .text_size(11.5)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .on_click((_e, clickCx) => {
                   clickCx.stop_propagation();
-                  commitMove(view, clickCx);
+                  closeMoveMenu(view, clickCx);
                 })
+                .child("Cancel")
             )
-            .child("Move")
+            .child(
+              div()
+                .id(`${id}-confirm`)
+                .px(10)
+                .py(3)
+                .rounded(4)
+                .font_medium()
+                .text_size(11.5)
+                .bg(effectiveOption ? t.accent : t.raised)
+                .text_color(effectiveOption ? t.background : t.dim)
+                .when(Boolean(effectiveOption), (btn) =>
+                  btn
+                    .cursor_pointer()
+                    .hover((s) => s.opacity(0.9))
+                    .on_click((_e, clickCx) => {
+                      clickCx.stop_propagation();
+                      commitMove(view, clickCx);
+                    })
+                )
+                .child(confirmLabel)
+            )
         )
     );
 
@@ -371,7 +560,7 @@ export function renderMovePopover(view, { id, trigger, snap, t }) {
     .on_open_change((nextOpen, popCx) => {
       if (!nextOpen) closeMoveMenu(view, popCx);
     })
-    .anchor("top_right")
+    .anchor(anchor)
     .trigger(trigger)
     .content(panel);
 }

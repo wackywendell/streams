@@ -92,7 +92,7 @@ export default class StreamsMod extends View {
       this.renameInput.on("submit", (_e, submitCx) => {
         commitRename(this, submitCx);
       });
-      this.moveSearchInput = InputState.new({ placeholder: "Filter streams…" });
+      this.moveSearchInput = InputState.new({ placeholder: "Filter or name new stream…" });
       this.moveSearchInput.on("change", (_e, changeCx) => {
         changeCx.notify();
       });

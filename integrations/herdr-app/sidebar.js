@@ -16,8 +16,14 @@ import {
   indexLive,
   resolveSidebarView,
   streamBulkActionState,
+  groupStreamSessions,
 } from "./state.js";
-import { coordinator, collectSnapshot, scheduleObserve } from "./runtime.js";
+import {
+  coordinator,
+  collectSnapshot,
+  scheduleObserve,
+  consumeMoveRequest,
+} from "./runtime.js";
 import {
   statusStyle,
   referenceIcon,
@@ -28,6 +34,7 @@ import {
   openMoveMenu,
   startRename,
   renderMenuPopover,
+  renderMovePopover,
 } from "./popovers.js";
 import { renderAllView } from "./view_all.js";
 import { renderStreamView } from "./view_stream.js";
@@ -51,6 +58,12 @@ export function renderSidebar(view, cx) {
     view.interaction = null;
   }
   view._lastContextKey = contextKey;
+
+  const queuedMove = consumeMoveRequest();
+  if (queuedMove?.sessionKey) {
+    openMoveMenu(view, queuedMove, cx, { notify: false });
+  }
+
   const monoFont = settings()?.font_family ?? "JetBrains Mono";
   const isRefreshing = coordinator.inFlightKey !== null;
   const resolvedView = resolveSidebarView({
@@ -61,6 +74,37 @@ export function renderSidebar(view, cx) {
     previewStreamKey: coordinator.previewStreamKey,
     previewSessionKey: coordinator.previewSessionKey,
   });
+
+  const moveKey = view.interaction?.kind === "move" ? view.interaction.sessionKey : null;
+  let moveAnchoredInBody = false;
+  if (moveKey) {
+    if (resolvedView.view === "session" && resolvedView.session?.key === moveKey) {
+      const sessForeign = coordinator.foreignHostBadge(resolvedView.session, activeSpace?.machine);
+      const sessWritable = !(sessForeign && sessForeign.state !== "online");
+      moveAnchoredInBody = sessWritable && !coordinator.isPending(`move:${moveKey}`);
+    } else if (resolvedView.view === "stream" && resolvedView.stream && view.sessionsOpen) {
+      const streamSessions = coordinator.getStreamSessions(resolvedView.stream.key);
+      if (streamSessions.some((s) => s.key === moveKey)) {
+        const groups = groupStreamSessions(streamSessions, {
+          liveSessionKeys: live.liveSessionKeys,
+          agentSinceBySession: live.agentSinceBySession,
+          currentSessionKey: resolvedView.currentSession?.key ?? null,
+          sort: view.sessionSort,
+        });
+        const nonEmptyGroups = groups.filter((g) => g.sessions.length > 0);
+        const onlyFinished =
+          nonEmptyGroups.length === 1 && nonEmptyGroups[0].id === "done_closed";
+        const ownerGroup = nonEmptyGroups.find((g) => g.sessions.some((s) => s.key === moveKey));
+        if (ownerGroup) {
+          const groupExpanded =
+            ownerGroup.id === "done_closed"
+              ? (view.sessionGroupsOpen.done_closed ?? onlyFinished)
+              : Boolean(view.sessionGroupsOpen[ownerGroup.id]);
+          moveAnchoredInBody = groupExpanded;
+        }
+      }
+    }
+  }
 
   const activeSegment = resolvedView.view;
   const sessionDisabled = !resolvedView.hasSessionAccess;
@@ -129,7 +173,7 @@ export function renderSidebar(view, cx) {
     .child(
       (() => {
         const refreshIcon = svg("mods/streams/icons/refresh-cw.svg").size(13);
-        return div()
+        const refreshBtn = div()
           .id("streams-refresh")
           .flex_none()
           .flex()
@@ -146,6 +190,15 @@ export function renderSidebar(view, cx) {
             clickCx.notify();
           })
           .child(isRefreshing ? refreshIcon.spin(900) : refreshIcon);
+        if (moveKey && !moveAnchoredInBody) {
+          return renderMovePopover(view, {
+            id: "streams-header-move-pop",
+            trigger: refreshBtn,
+            snap,
+            t,
+          });
+        }
+        return refreshBtn;
       })()
     );
 
@@ -467,6 +520,79 @@ export function renderSidebar(view, cx) {
     return items;
   };
 
+  const buildSessionHeaderMenuItems = ({
+    session,
+    streamKey,
+    livePane = null,
+    isUnopened = false,
+    writable = true,
+  }) => {
+    const sessionKey = session?.key ?? null;
+    const isRenaming = Boolean(sessionKey && coordinator.isPending(`rename:${sessionKey}`));
+    const isMoving = Boolean(sessionKey && coordinator.isPending(`move:${sessionKey}`));
+    const isResuming = Boolean(sessionKey && coordinator.isPending(`resume:${sessionKey}`));
+    const items = [
+      {
+        id: "rename",
+        label: "Rename…",
+        disabled: !sessionKey || !writable || isRenaming,
+        onSelect: (actCx) => {
+          if (!sessionKey || !writable) return;
+          startRename(
+            view,
+            { kind: "session", key: sessionKey, streamKey, title: session.title ?? "" },
+            actCx
+          );
+        },
+      },
+      {
+        id: "move",
+        label: "Move to stream…",
+        disabled: !sessionKey || !writable || isMoving,
+        onSelect: (actCx) => {
+          if (!sessionKey || !writable) return;
+          openMoveMenu(
+            view,
+            {
+              sessionKey,
+              sourceStreamKey: streamKey,
+              sessionTitle: session.title ?? "",
+            },
+            actCx
+          );
+        },
+      },
+    ];
+    if (isUnopened) {
+      items.push({
+        id: "resume",
+        label: isResuming ? "Resuming…" : "Resume",
+        disabled: !sessionKey || isResuming,
+        onSelect: (actCx) => {
+          resumeSingleSession(actCx, streamKey, sessionKey);
+        },
+      });
+    } else if (livePane) {
+      items.push({
+        id: "close-term",
+        label: "Close terminal",
+        onSelect: () => {
+          run("pane.close", { pane: livePane });
+        },
+      });
+    }
+    items.push({ type: "divider" });
+    items.push({
+      id: "copy-id",
+      label: "Copy session ID",
+      disabled: !session?.id,
+      onSelect: (actCx) => {
+        if (session?.id) actCx.write_to_clipboard(session.id);
+      },
+    });
+    return items;
+  };
+
   const buildReferenceMenuItems = (item) => {
     const isDoc = item.kind === "document";
     const isArtifact = item.kind === "artifact";
@@ -766,6 +892,7 @@ export function renderSidebar(view, cx) {
     isRefreshing,
     resolvedView,
     buildStatusMenuItems,
+    buildSessionHeaderMenuItems,
     resumeSingleSession,
     renderReferencesSection,
   });

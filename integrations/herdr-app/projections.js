@@ -496,6 +496,226 @@ function pathMatchesDirectory(candidatePath, sessionCwd, sessionRepoRoot) {
 }
 
 /**
+ * True when two known directory paths do not match and neither is an ancestor of the other.
+ */
+export function foldersDiffer(spaceFolder, sessionDir) {
+  const normSpace = normalizePath(spaceFolder);
+  const normSession = normalizePath(sessionDir);
+  if (!normSpace || !normSession) return false;
+  if (normSpace === normSession) return false;
+  if (normSession.startsWith(`${normSpace}/`) || normSpace.startsWith(`${normSession}/`)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Single-pass map of live Herdr Spaces to enrolled Streams on `targetMachine`, plus the
+ * primary live Space for each Stream (preferring explicit bindings, then single-Stream Spaces,
+ * then multi-Stream Spaces).
+ */
+export function resolveStreamSpaceMap({
+  spaces = [],
+  panes = [],
+  terminalList = [],
+  agents = [],
+  sessions = null,
+  spaceBindings = null,
+  targetMachine = null,
+} = {}) {
+  const machine = targetMachine ?? null;
+  const liveSpaces = (spaces ?? []).filter((s) => s?.id && (s.machine ?? null) === machine);
+  const spaceById = new Map(liveSpaces.map((s) => [s.id, s]));
+  const tabToSpace = new Map();
+  for (const space of liveSpaces) {
+    for (const tab of space.tabs ?? []) {
+      const tabId = typeof tab === "string" ? tab : tab?.id;
+      if (tabId) tabToSpace.set(tabId, space.id);
+    }
+  }
+
+  const termByAddr = new Map();
+  for (const term of terminalList ?? []) {
+    const parsed = parseTerminalAddress(term);
+    if (parsed && parsed.machine === machine) termByAddr.set(parsed.address, term);
+  }
+
+  const paneByTerm = new Map();
+  for (const pane of panes ?? []) {
+    if (!pane) continue;
+    const addr = parseTerminalAddress(pane.terminal ?? pane.content?.terminal)?.address;
+    if (addr && !paneByTerm.has(addr)) paneByTerm.set(addr, pane);
+  }
+
+  const runningByTerm = runningSessionTerminals({ terminalList, panes, agents });
+  const streamsBySpace = new Map();
+  const recordSpaceStream = (spaceId, stKey) => {
+    if (!spaceId || !stKey || !spaceById.has(spaceId)) return;
+    let set = streamsBySpace.get(spaceId);
+    if (!set) {
+      set = new Set();
+      streamsBySpace.set(spaceId, set);
+    }
+    set.add(stKey);
+  };
+
+  for (const [addr, term] of termByAddr) {
+    if (term.state && term.state !== "live") continue;
+    const pane = paneByTerm.get(addr);
+    if (isInteractiveShell(pane, term)) continue;
+    const sk = runningByTerm.get(addr) ?? term.labels?.[LABEL_SESSION]?.trim() ?? null;
+    const stKey =
+      (sk ? sessions?.get?.(sk)?.stream : null) ?? term.labels?.[LABEL_STREAM]?.trim() ?? null;
+    if (!stKey) continue;
+    const paneSpaceId = pane?.tab ? tabToSpace.get(pane.tab) : null;
+    const labelSpaceRaw = term.labels?.[LABEL_HERDR_SPACE]?.trim() ?? null;
+    const spaceId =
+      paneSpaceId ?? (labelSpaceRaw ? qualifyForMachine(labelSpaceRaw, machine) : null);
+    recordSpaceStream(spaceId, stKey);
+  }
+
+  const toSummary = (space) => ({
+    id: space.id,
+    name: space.name ?? "",
+    folder: space.folder ?? null,
+    isShared: (streamsBySpace.get(space.id)?.size ?? 0) > 1,
+  });
+
+  const spaceByStream = new Map();
+  if (spaceBindings) {
+    const entries =
+      spaceBindings instanceof Map ? spaceBindings.entries() : Object.entries(spaceBindings);
+    for (const [spaceId, boundStream] of entries) {
+      if (boundStream && !spaceByStream.has(boundStream) && spaceById.has(spaceId)) {
+        spaceByStream.set(boundStream, toSummary(spaceById.get(spaceId)));
+      }
+    }
+  }
+
+  // Prefer single-Stream Spaces over multi-Stream Spaces.
+  for (const space of liveSpaces) {
+    const stSet = streamsBySpace.get(space.id);
+    if (!stSet || stSet.size !== 1) continue;
+    const onlyStream = stSet.values().next().value;
+    if (onlyStream && !spaceByStream.has(onlyStream)) {
+      spaceByStream.set(onlyStream, toSummary(space));
+    }
+  }
+  for (const space of liveSpaces) {
+    const stSet = streamsBySpace.get(space.id);
+    if (!stSet || stSet.size <= 1) continue;
+    for (const stKey of stSet) {
+      if (!spaceByStream.has(stKey)) {
+        spaceByStream.set(stKey, toSummary(space));
+      }
+    }
+  }
+
+  return { spaceById, tabToSpace, streamsBySpace, spaceByStream };
+}
+
+/**
+ * Determine whether a live Session's tab is sitting outside its Stream's live Space or
+ * sharing a Space with another Stream. Returns null when the Session is not live or already
+ * occupies a clean single-Stream Space for its Stream.
+ */
+export function resolveSessionSpaceStatus({
+  sessionKey,
+  streamKey,
+  sessionDirectory = null,
+  spaces = [],
+  panes = [],
+  terminalList = [],
+  agents = [],
+  sessions = null,
+  spaceBindings = null,
+  targetMachine = null,
+} = {}) {
+  if (!sessionKey || !streamKey) return null;
+  const liveMatch = findLivePaneForSession({ sessionKey, panes, terminalList, agents });
+  if (!liveMatch?.tab) return null;
+
+  const { spaceById, tabToSpace, streamsBySpace, spaceByStream } = resolveStreamSpaceMap({
+    spaces,
+    panes,
+    terminalList,
+    agents,
+    sessions,
+    spaceBindings,
+    targetMachine,
+  });
+
+  const currentSpaceId = tabToSpace.get(liveMatch.tab) ?? null;
+  const currentSpace = currentSpaceId ? spaceById.get(currentSpaceId) ?? null : null;
+  if (!currentSpace) return null;
+
+  const paneObj = (panes ?? []).find((p) => p?.pane === liveMatch.pane) ?? null;
+  const sessionDir =
+    paneObj?.cwd ?? sessionDirectory ?? sessions?.get?.(sessionKey)?.directory ?? null;
+
+  const currentStreams = streamsBySpace.get(currentSpace.id) ?? new Set();
+  const bindingFor = (spaceId) => {
+    if (!spaceBindings || !spaceId) return null;
+    if (spaceBindings instanceof Map) return spaceBindings.get(spaceId) ?? null;
+    return typeof spaceBindings[spaceId] === "string" ? spaceBindings[spaceId] : null;
+  };
+  const currentBoundStream = bindingFor(currentSpace.id);
+  const otherStreamCount = [...currentStreams].filter((k) => k !== streamKey).length;
+  const isSharedSpace =
+    otherStreamCount > 0 || (Boolean(currentBoundStream) && currentBoundStream !== streamKey);
+
+  const primarySpace = spaceByStream.get(streamKey) ?? null;
+  let targetSpace = primarySpace && primarySpace.id !== currentSpace.id ? primarySpace : null;
+  if (!targetSpace) {
+    // Also detect when the same Stream is split across two dedicated single-Stream Spaces.
+    for (const space of spaceById.values()) {
+      if (space.id === currentSpace.id) continue;
+      const stSet = streamsBySpace.get(space.id);
+      if (stSet && stSet.size === 1 && stSet.has(streamKey)) {
+        targetSpace = {
+          id: space.id,
+          name: space.name ?? "",
+          folder: space.folder ?? null,
+        };
+        break;
+      }
+    }
+  }
+  const currentSummary = {
+    id: currentSpace.id,
+    name: currentSpace.name ?? "",
+    folder: currentSpace.folder ?? null,
+  };
+  if (targetSpace) {
+    return {
+      kind: "other-space",
+      currentSpace: currentSummary,
+      targetSpace: {
+        id: targetSpace.id,
+        name: targetSpace.name ?? "",
+        folder: targetSpace.folder ?? null,
+      },
+      isSharedSpace,
+      otherStreamCount,
+      foldersDiffer: foldersDiffer(targetSpace.folder, sessionDir),
+      sessionDir,
+    };
+  }
+  if (isSharedSpace) {
+    return {
+      kind: "shared-space",
+      currentSpace: currentSummary,
+      targetSpace: null,
+      isSharedSpace: true,
+      otherStreamCount,
+      foldersDiffer: false,
+      sessionDir,
+    };
+  }
+  return null;
+}
+
+/**
  * Find the unqualified space key for `streamKey` from the `herdr.space` label of any terminal
  * on `machine` (`null` for local) labelled `streams.stream=<streamKey>`. Returns null when none exists.
  */
@@ -861,6 +1081,9 @@ export function buildMoveCandidates({
   hostId = null,
   streams = [],
   openCounts = new Map(),
+  spaceByStream = null,
+  currentSpaceId = null,
+  sessionDirectory = null,
   query = "",
 } = {}) {
   const q = (query ?? "").trim().toLowerCase();
@@ -869,15 +1092,24 @@ export function buildMoveCandidates({
     if (!item?.key || item.key === sourceStreamKey) continue;
     if (hostId && item.host_id && item.host_id !== hostId) continue;
     if (q) {
-      const hay = `${item.title ?? ""} ${item.goal ?? ""} ${item.id ?? ""}`.toLowerCase();
+      const spaceName = spaceByStream?.get?.(item.key)?.name ?? "";
+      const hay = `${item.title ?? ""} ${item.goal ?? ""} ${item.id ?? ""} ${spaceName}`.toLowerCase();
       if (!hay.includes(q)) continue;
     }
     const openCount = openCounts?.get?.(item.key) ?? 0;
+    const space = spaceByStream?.get?.(item.key) ?? null;
+    const isSameSpace = Boolean(currentSpaceId && space?.id === currentSpaceId);
+    const diffFolder = Boolean(
+      space?.folder && sessionDirectory && foldersDiffer(space.folder, sessionDirectory)
+    );
     list.push({
       stream: item,
       openCount,
       isOpen: openCount > 0,
       isArchived: item.status === "done" || item.status === "closed",
+      space,
+      isSameSpace,
+      foldersDiffer: diffFolder,
     });
   }
   list.sort((a, b) => {

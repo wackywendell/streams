@@ -22,6 +22,7 @@ const mockEnv = {
   runs: [],
   overlays: [],
   closedOverlays: [],
+  toasts: [],
   commandResolvers: [],
   exec: async () => ({ code: 0, stdout: JSON.stringify({ items: [], unreadable: [] }), stderr: "" }),
 };
@@ -163,7 +164,7 @@ registerHooks({
           export const setShared = (k, v) => mockEnv.shared.set(k, v);
           export const nextCommand = () =>
             new Promise((resolve) => mockEnv.commandResolvers.push(resolve));
-          export const notify = () => {};
+          export const notify = (n) => mockEnv.toasts.push(n);
         `,
       };
     }
@@ -818,3 +819,203 @@ test("renderSidebar shows and dismisses streams.report_error warning banner even
   resetRuntimeStateForTest();
 });
 
+test("Session view Move button, Space-aware Move popover with Create New Stream, Space mismatch strip, and streams.move palette command", async () => {
+  resetRuntimeStateForTest();
+  coordinator.sessions.clear();
+  coordinator.streams.clear();
+  coordinator.lists.clear();
+  coordinator.recordHostMachine("h1", null);
+
+  const collectText = (node, out = []) => {
+    if (typeof node === "string") out.push(node);
+    else if (node && Array.isArray(node._children)) {
+      for (const child of node._children) collectText(child, out);
+    }
+    return out;
+  };
+
+  const s1 = {
+    key: "h1/pi/s1",
+    host_id: "h1",
+    id: "s1",
+    stream_id: "st1",
+    stream: "h1/st1",
+    title: "Refactor UI",
+    status: "active",
+    directory: "/Users/test/repo-a",
+    references: [],
+    artifacts: [],
+    updated_at_ms: Date.now() - 30_000,
+    detail: true,
+  };
+  const s2 = {
+    key: "h1/pi/s2",
+    host_id: "h1",
+    id: "s2",
+    stream_id: "st2",
+    stream: "h1/st2",
+    title: "Beta Session",
+    status: "active",
+    directory: "/Users/test/repo-b",
+    references: [],
+    artifacts: [],
+    updated_at_ms: Date.now() - 10_000,
+    detail: true,
+  };
+  const st1 = {
+    key: "h1/st1",
+    host_id: "h1",
+    id: "st1",
+    title: "Alpha Stream",
+    status: "active",
+    sessions: [s1],
+    sessionKeys: [s1.key],
+    active_sessions: 1,
+    total_sessions: 1,
+    last_activity_ms: Date.now(),
+    detail: true,
+  };
+  const st2 = {
+    key: "h1/st2",
+    host_id: "h1",
+    id: "st2",
+    title: "Beta Stream",
+    status: "active",
+    sessions: [s2],
+    sessionKeys: [s2.key],
+    active_sessions: 1,
+    total_sessions: 1,
+    last_activity_ms: Date.now(),
+    detail: true,
+  };
+  coordinator.sessions.set(s1.key, s1);
+  coordinator.sessions.set(s2.key, s2);
+  coordinator.streams.set(st1.key, st1);
+  coordinator.streams.set(st2.key, st2);
+  const bucket = coordinator._getListEntry(null, "local");
+  bucket.keys = [st1.key, st2.key];
+  bucket.loaded = true;
+  coordinator.lastCompletedAt = Date.now();
+
+  mockEnv.runs = [];
+  mockEnv.toasts = [];
+  mockEnv.commandResolvers = [];
+  mockEnv.spaces = [
+    { id: "sp1", name: "Alpha Space", folder: "/Users/test/repo-a", machine: null, active: true, tabs: [{ id: "tab1", active: true }] },
+    { id: "sp2", name: "wt-beta", folder: "/Users/test/repo-b", machine: null, active: false, tabs: [{ id: "tab2", active: true }] },
+  ];
+  mockEnv.panes = [
+    { pane: "p1", tab: "tab1", terminal: "t1", focused: true, cwd: "/Users/test/repo-a", program: { key: "pi", name: "pi", agent: true } },
+    { pane: "p2", tab: "tab2", terminal: "t2", focused: false, cwd: "/Users/test/repo-b", program: { key: "pi", name: "pi", agent: true } },
+  ];
+  mockEnv.terminals = [
+    { address: "t1", state: "live", labels: { [LABEL_SESSION]: s1.key, [LABEL_STREAM]: st1.key } },
+    { address: "t2", state: "live", labels: { [LABEL_SESSION]: s2.key, [LABEL_STREAM]: st2.key } },
+  ];
+  mockEnv.agents = [
+    { address: "t1", app: "pi", program: { key: "pi", agent: true } },
+    { address: "t2", app: "pi", program: { key: "pi", agent: true } },
+  ];
+  mockEnv.focused = { pane: "p1" };
+  mockEnv.layout = {
+    id: "root",
+    type: "row",
+    children: [
+      {
+        id: "panel",
+        type: "column",
+        hidden: false,
+        children: [
+          {
+            id: "panel-body",
+            type: "stack",
+            active: "streams",
+            children: [{ id: "streams", type: "block", content: { mod: "streams" } }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const cx = makeCx();
+  mockEnv.props = { label: "Streams" };
+  const sidebar = new StreamsMod();
+  sidebar.init(mockEnv.props, cx);
+  coordinator.preferredView = "session";
+
+  // 1. Clean single-Stream Space renders Move… button & ⋮ menu, with NO mismatch banner.
+  let tree = sidebar.render(cx);
+  const moveBtn = findEl(tree, "session-stream-move-btn");
+  assert.ok(moveBtn, "Session view should render Move… button");
+  assert.ok(findEl(tree, "session-menu-btn"), "Session view should render ⋮ actions menu");
+  assert.equal(findEl(tree, "session-space-mismatch"), null);
+  assert.equal(findEl(tree, "session-space-shared"), null);
+
+  // 2. Clicking Move… opens Move popover showing Space name & folder difference for Beta Stream.
+  moveBtn.handlers.click({}, cx);
+  tree = sidebar.render(cx);
+  const pop = findEl(tree, "session-move-pop-s1-panel");
+  assert.ok(pop, "Move popover should open from Session view");
+  const popTexts = collectText(pop);
+  assert.ok(popTexts.includes("Beta Stream"));
+  assert.ok(popTexts.some((txt) => txt.includes("Space: wt-beta")), `expected Space name in ${JSON.stringify(popTexts)}`);
+  assert.ok(popTexts.some((txt) => txt.includes("Different folder")), `expected folder warning in ${JSON.stringify(popTexts)}`);
+
+  // 3. Typing a new stream name offers "+ Create" option, switches confirm button to "Create & Move", and invokes createStreamAndMoveSession.
+  let createdTitle = null;
+  const origCreate = coordinator.createStreamAndMoveSession.bind(coordinator);
+  coordinator.createStreamAndMoveSession = async (opts) => {
+    createdTitle = opts.title;
+    return { ok: true, streamKey: "h1/st-new" };
+  };
+  try {
+    sidebar.moveSearchInput.set_value("Brand New Stream");
+    tree = sidebar.render(cx);
+    const createRow = findEl(tree, "session-move-pop-s1-create");
+    assert.ok(createRow, "Typing non-empty query should show + Create option");
+    const confirmBtn = findEl(tree, "session-move-pop-s1-confirm");
+    assert.ok(collectText(confirmBtn).includes("Create & Move"));
+    confirmBtn.handlers.click({}, cx);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(createdTitle, "Brand New Stream");
+  } finally {
+    coordinator.createStreamAndMoveSession = origCreate;
+  }
+
+  // 4. Stranded tab: s1 now belongs to st2 while still open in sp1 -> mismatch strip + Go to space runs space.select.
+  s1.stream = st2.key;
+  s1.stream_id = st2.id;
+  mockEnv.terminals[0].labels[LABEL_STREAM] = st2.key;
+  tree = sidebar.render(cx);
+  const mismatch = findEl(tree, "session-space-mismatch");
+  assert.ok(mismatch, "Stranded tab should render session-space-mismatch strip");
+  const goBtn = findEl(tree, "session-space-go");
+  assert.ok(goBtn);
+  mockEnv.runs = [];
+  goBtn.handlers.click({}, cx);
+  assert.deepEqual(mockEnv.runs, [{ cmd: "space.select", args: { id: "sp2" } }]);
+
+  // 5. Command palette streams.move in All view opens Move popover anchored to sidebar header without changing preferredView.
+  coordinator.preferredView = "all";
+  sidebar.render(cx);
+  const deliverAll = async (cmd) => {
+    const waiters = mockEnv.commandResolvers.splice(0);
+    for (const resolve of waiters) resolve(cmd);
+    await new Promise((r) => setTimeout(r, 0));
+  };
+  await deliverAll("move");
+  tree = sidebar.render(cx);
+  assert.equal(coordinator.preferredView, "all", "streams.move should preserve preferredView");
+  assert.ok(findEl(tree, "streams-header-move-pop-panel"), "All view should anchor Move popover to header");
+
+  // 6. Command palette streams.move on unenrolled tab notifies toast cleanly.
+  sidebar.interaction = null;
+  mockEnv.terminals[0].labels = {};
+  mockEnv.toasts = [];
+  await deliverAll("move");
+  assert.equal(mockEnv.toasts.length, 1);
+  assert.equal(mockEnv.toasts[0].title, "No enrolled Session");
+
+  await sidebar.close();
+  resetRuntimeStateForTest();
+});

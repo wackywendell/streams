@@ -13,6 +13,12 @@
       "command": "streams.refresh",
       "group": "Streams",
       "words": "reload sync catalog"
+    },
+    {
+      "title": "Streams: Move session to stream…",
+      "command": "streams.move",
+      "group": "Streams",
+      "words": "move session stream space"
     }
   ]
 }

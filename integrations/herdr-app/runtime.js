@@ -21,6 +21,7 @@ import {
   notify as herdrNotify,
 } from "herdr";
 import {
+  indexLive,
   resolveTabRenameTargets,
   resolveSpaceRenameTargets,
   runningSessionTerminals,
@@ -30,6 +31,7 @@ import {
 let lastWindowActive = false;
 let lastWindowVisible = true;
 let lastScheduledObsKey = null;
+let pendingMoveRequest = null;
 const lastTabRenameAttempts = new Map();
 const lastSpaceRenameAttempts = new Map();
 let mountedSidebars = 0;
@@ -37,6 +39,16 @@ const mountedFrames = new Set();
 
 const sidebarWaiters = new Set();
 const frameWaiters = new Set();
+
+export function queueMoveRequest(req) {
+  pendingMoveRequest = req ?? null;
+}
+
+export function consumeMoveRequest() {
+  const req = pendingMoveRequest;
+  pendingMoveRequest = null;
+  return req;
+}
 
 export function findNode(node, id) {
   if (node?.id === id) return node;
@@ -118,7 +130,7 @@ export function shouldHandleModCommand(view) {
   return false;
 }
 
-export function toggleStreamsPanel(rawProps = {}) {
+function resolveStreamsPanelTarget(rawProps = {}) {
   const root = (() => {
     try {
       return layout();
@@ -128,16 +140,34 @@ export function toggleStreamsPanel(rawProps = {}) {
   })();
   const panel = findNode(root, "panel");
   const body = findNode(root, "panel-body");
-  if (!panel || !body) return false;
+  if (!panel || !body) return null;
   const children = Array.isArray(body.children) ? body.children : [];
   const panelId =
     rawProps?.panel_id ??
     children.find((child) => child.content?.mod === "streams")?.id ??
     "streams";
-  if (!children.some((child) => child.id === panelId)) return false;
-  if (panel.hidden || body.active !== panelId) {
-    run("layout.select", { id: "panel-body", child: panelId });
-    if (panel.hidden) {
+  if (!children.some((child) => child.id === panelId)) return null;
+  return { panel, body, panelId };
+}
+
+export function showStreamsPanel(rawProps = {}) {
+  const target = resolveStreamsPanelTarget(rawProps);
+  if (!target) return false;
+  if (target.body.active !== target.panelId) {
+    run("layout.select", { id: "panel-body", child: target.panelId });
+  }
+  if (target.panel.hidden) {
+    run("layout.show", { id: "panel" });
+  }
+  return true;
+}
+
+export function toggleStreamsPanel(rawProps = {}) {
+  const target = resolveStreamsPanelTarget(rawProps);
+  if (!target) return false;
+  if (target.panel.hidden || target.body.active !== target.panelId) {
+    run("layout.select", { id: "panel-body", child: target.panelId });
+    if (target.panel.hidden) {
       run("layout.show", { id: "panel" });
     }
   } else {
@@ -147,13 +177,69 @@ export function toggleStreamsPanel(rawProps = {}) {
 }
 
 export function handleStreamsCommand(view, cx, command, rawProps = {}) {
-  if (command !== "toggle" && command !== "refresh") return false;
+  if (command !== "toggle" && command !== "refresh" && command !== "move") return false;
   if (!shouldHandleModCommand(view)) return false;
   if (command === "toggle") {
     return toggleStreamsPanel(rawProps);
   }
   if (command === "refresh") {
     scheduleObserve(view, cx, collectSnapshot(), { force: true });
+    return true;
+  }
+  if (command === "move") {
+    const snap = collectSnapshot();
+    const live = indexLive(snap, {
+      sessions: coordinator.sessions,
+      staleSessionKeys: coordinator.staleSessionKeys,
+      lastFocusedStreamBySpace: coordinator.lastFocusedStreamBySpace,
+    });
+    let sessionKey = live.activeSessionKey ?? null;
+    let sourceStreamKey = live.activeStreamKey ?? null;
+    if (!sessionKey && view._role === "sidebar" && coordinator.previewSessionKey) {
+      sessionKey = coordinator.previewSessionKey;
+      sourceStreamKey =
+        coordinator.sessions.get(sessionKey)?.stream ?? coordinator.previewStreamKey ?? null;
+    }
+    if (!sessionKey) {
+      coordinator.notifyToast?.({
+        title: "No enrolled Session",
+        body: "Focus an enrolled Session tab to move it to another Stream.",
+        level: "info",
+      });
+      return true;
+    }
+    const cached = coordinator.sessions.get(sessionKey) ?? null;
+    const foreignHost = coordinator.foreignHostBadge(
+      cached ?? { key: sessionKey },
+      snap.activeSpace?.machine
+    );
+    if (foreignHost && foreignHost.state !== "online") {
+      coordinator.notifyToast?.({
+        title: "Session is read-only",
+        body: foreignHost.tooltip || "Session host is offline.",
+        level: "warning",
+      });
+      return true;
+    }
+    queueMoveRequest({
+      sessionKey,
+      sourceStreamKey: cached?.stream ?? sourceStreamKey,
+      sessionTitle: cached?.title ?? "",
+    });
+    const shown = showStreamsPanel(rawProps);
+    if (!shown && view._role !== "sidebar") {
+      consumeMoveRequest();
+      coordinator.notifyToast?.({
+        title: "Streams panel unavailable",
+        body: "Add the Streams sidebar panel to this layout to move Sessions.",
+        level: "warning",
+      });
+      return false;
+    }
+    notifyStreamsViews("sidebar");
+    if (view._role === "sidebar") {
+      cx?.notify?.();
+    }
     return true;
   }
   return false;
@@ -329,6 +415,7 @@ export function resetRuntimeStateForTest() {
   lastWindowActive = false;
   lastWindowVisible = true;
   lastScheduledObsKey = null;
+  pendingMoveRequest = null;
   lastTabRenameAttempts.clear();
   lastSpaceRenameAttempts.clear();
   mountedSidebars = 0;
