@@ -7,6 +7,7 @@
 export const LABEL_SESSION = "streams.session";
 export const LABEL_STREAM = "streams.stream";
 export const LABEL_SAVED = "streams.saved";
+export const LABEL_REPORT_ERROR = "streams.report_error";
 export const LABEL_HERDR_SPACE = "herdr.space";
 export const LABEL_HERDR_TAB = "herdr.tab";
 export const SHARED_TERMINAL_MARKS_KEY = "terminal.marks";
@@ -753,6 +754,23 @@ export function indexLive(
   const activeSessionKey = activeTerm ? runningByTerm.get(activeTerm) ?? null : null;
   const activeStreamKey = activeTerm ? streamKeyForTerm(activeTerm, activeSessionKey) : null;
 
+  let activeReportError = null;
+  const errorCheckOrder = [];
+  if (focusedTerminal && visible.includes(focusedTerminal)) errorCheckOrder.push(focusedTerminal);
+  if (activeTerm && !errorCheckOrder.includes(activeTerm)) errorCheckOrder.push(activeTerm);
+  for (const addr of visible) {
+    if (!errorCheckOrder.includes(addr)) errorCheckOrder.push(addr);
+  }
+  for (const addr of errorCheckOrder) {
+    const term = termByAddr.get(addr);
+    if (!term || (term.state && term.state !== "live")) continue;
+    const rawError = term.labels?.[LABEL_REPORT_ERROR];
+    if (typeof rawError === "string" && rawError.trim().length > 0) {
+      activeReportError = { terminal: addr, message: rawError.trim() };
+      break;
+    }
+  }
+
   let spaceStreamKey = null;
   if (
     activeSpace &&
@@ -799,6 +817,7 @@ export function indexLive(
     activeTerm,
     activeSessionKey,
     activeStreamKey,
+    activeReportError,
     spaceStreamKey,
   };
 }

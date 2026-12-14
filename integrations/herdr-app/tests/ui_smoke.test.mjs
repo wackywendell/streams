@@ -775,3 +775,46 @@ test("syncSpaceAndTabNames dispatches space.rename for single-Stream Spaces and 
   resetRuntimeStateForTest();
 });
 
+test("renderSidebar shows and dismisses streams.report_error warning banner even on unenrolled tabs", () => {
+  resetRuntimeStateForTest();
+  mockEnv.spaces = [
+    { id: "sp-err", name: "work", machine: null, active: true, tabs: [{ id: "tb-err", name: "1", active: true }] },
+  ];
+  mockEnv.panes = [
+    { pane: "p-err", tab: "tb-err", terminal: "t-err", focused: true, program: { key: "agy", agent: true } },
+  ];
+  mockEnv.terminals = [
+    {
+      address: "t-err",
+      state: "live",
+      labels: { "streams.report_error": "agy timed out after 120000ms" },
+    },
+  ];
+  mockEnv.agents = [{ address: "t-err", program: { key: "agy", agent: true } }];
+  mockEnv.focused = { pane: "p-err", terminal: "t-err", tab: "tb-err", space: "sp-err" };
+
+  const cx = makeCx();
+  mockEnv.props = { label: "Streams" };
+  const sidebar = new StreamsMod();
+  sidebar.init(mockEnv.props, cx);
+
+  const tree = sidebar.render(cx);
+  const dismissBtn = findEl(tree, "streams-error-dismiss");
+  assert.ok(dismissBtn, "expected report_error banner to render with dismiss button");
+  assert.match(JSON.stringify(tree), /Reporting failed/);
+  assert.match(JSON.stringify(tree), /agy timed out after 120000ms/);
+
+  // Dismiss hides the same error without mutating hc labels.
+  dismissBtn.handlers.click({}, cx);
+  const treeAfterDismiss = sidebar.render(cx);
+  assert.equal(findEl(treeAfterDismiss, "streams-error-dismiss"), null);
+
+  // A new error message on the same terminal reappears automatically.
+  mockEnv.terminals[0].labels["streams.report_error"] = "new inference error";
+  const treeNewError = sidebar.render(cx);
+  assert.ok(findEl(treeNewError, "streams-error-dismiss"));
+  assert.match(JSON.stringify(treeNewError), /new inference error/);
+
+  resetRuntimeStateForTest();
+});
+

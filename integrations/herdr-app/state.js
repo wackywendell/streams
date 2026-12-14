@@ -8,6 +8,7 @@ import {
   LABEL_SESSION,
   LABEL_STREAM,
   LABEL_SAVED,
+  LABEL_REPORT_ERROR,
   LABEL_HERDR_SPACE,
   LABEL_HERDR_TAB,
   SHARED_TERMINAL_MARKS_KEY,
@@ -163,6 +164,7 @@ export class StreamsCoordinator {
     this.previewSessionKey = null; // sessionKey
     this.readError = null;
     this.actionError = null;
+    this.dismissedReportErrors = new Map(); // terminalAddr -> dismissed error message
 
     this.lastSpaceTabKey = null;
     this._lastPublishedSharedJson = null;
@@ -535,6 +537,14 @@ export class StreamsCoordinator {
     if (live.activeSpace?.id && live.activeStreamKey) {
       this.lastFocusedStreamBySpace.set(live.activeSpace.id, live.activeStreamKey);
     }
+    if (this.dismissedReportErrors.size > 0) {
+      for (const [termAddr, dismissedMsg] of this.dismissedReportErrors) {
+        const currentMsg = live.termByAddr?.get(termAddr)?.labels?.[LABEL_REPORT_ERROR]?.trim() || "";
+        if (!currentMsg || currentMsg !== dismissedMsg) {
+          this.dismissedReportErrors.delete(termAddr);
+        }
+      }
+    }
   }
 
   isPending(key) {
@@ -839,6 +849,17 @@ export class StreamsCoordinator {
     this.readError = null;
     this._getListEntry().error = null;
     this.notifyViews();
+  }
+
+  dismissReportError(terminal, message) {
+    if (!terminal || !message) return;
+    this.dismissedReportErrors.set(terminal, message);
+    this.notifyViews();
+  }
+
+  isReportErrorDismissed(reportError) {
+    if (!reportError?.terminal || !reportError?.message) return false;
+    return this.dismissedReportErrors.get(reportError.terminal) === reportError.message;
   }
 
   /** Read `streams config get herdr --json` once from the local desktop running herdr-app. */

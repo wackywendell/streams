@@ -192,6 +192,10 @@ export function renderSidebar(view, cx) {
   const hostBucket = coordinator.getStreamList();
   const bannerError =
     coordinator.readError || (resolvedView.view === "all" ? hostBucket.error : null);
+  const reportError =
+    live.activeReportError && !coordinator.isReportErrorDismissed(live.activeReportError)
+      ? live.activeReportError
+      : null;
   const activeBanner = coordinator.actionError
     ? {
         kind: "action",
@@ -212,7 +216,18 @@ export function renderSidebar(view, cx) {
           color: t.blocked,
           onDismiss: () => coordinator.clearReadError(),
         }
-      : null;
+      : reportError
+        ? {
+            kind: "report",
+            title: "Reporting failed",
+            message: reportError.message,
+            copyText: null,
+            copyLabel: "Copy",
+            color: t.working,
+            onDismiss: () =>
+              coordinator.dismissReportError(reportError.terminal, reportError.message),
+          }
+        : null;
 
   const statusLabel = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
