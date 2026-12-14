@@ -11,6 +11,26 @@ const FILE_TOOLS = new Map([
 ]);
 
 const UNSAFE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const STREAMS_SLASH_TURN_RE = /^\/streams:(?:status|name|report)(?:\s|$)/;
+const USER_REQUEST_ENVELOPE_RE =
+  /^<USER_REQUEST>\r?\n?([\s\S]*)\r?\n?<\/USER_REQUEST>(?:\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*)?$/;
+const METADATA_BLOCK_RE =
+  /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/g;
+
+/**
+ * Unwrap Antigravity's `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`
+ * envelope around a `USER_INPUT` row so reporting sees only what the user actually wrote.
+ */
+export function extractUserInputText(rawContent) {
+  if (typeof rawContent !== "string") return "";
+  const trimmed = rawContent.trim();
+  if (!trimmed) return "";
+  const envelope = USER_REQUEST_ENVELOPE_RE.exec(trimmed);
+  if (envelope) {
+    return envelope[1].trim();
+  }
+  return trimmed.replace(METADATA_BLOCK_RE, "").trim();
+}
 
 function isCleanPath(value) {
   return typeof value === "string" && value.trim().length > 0 && !UNSAFE_CHAR_RE.test(value);
@@ -68,8 +88,8 @@ export function parseTranscriptText(text, mode = "trimmed") {
     }
 
     if (row.type === "USER_INPUT") {
-      const content = typeof row.content === "string" ? row.content.trim() : "";
-      if (!content) continue;
+      const content = extractUserInputText(row.content);
+      if (!content || STREAMS_SLASH_TURN_RE.test(content)) continue;
       userTurns += 1;
       messages.push({ role: "user", text: content });
       continue;

@@ -67,3 +67,64 @@ test("parseTranscriptText extracts trimmed dialogue and file activity while skip
   assert.match(full.messages[1].text, /Tool calls:/);
   assert.match(full.messages[1].text, /cargo test/);
 });
+
+test("parseTranscriptText strips agy metadata envelopes and skips /streams:* slash turns", () => {
+  const lines = [
+    JSON.stringify({
+      step_index: 0,
+      type: "USER_INPUT",
+      status: "DONE",
+      content: [
+        "<USER_REQUEST>",
+        "Investigate PR #64 measure dimensions",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-14T10:03:15-05:00.",
+        "</ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "The user changed setting `Model Selection` from None to Gemini 4 Neon.",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n"),
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      content: "Summarized PR #64.",
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: "USER_INPUT",
+      status: "DONE",
+      content: [
+        "<USER_REQUEST>",
+        "/streams:report focus on PR #64",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "/streams:report is a [Slash Command]:",
+        "<SKILL>Record or refresh the durable Streams Session...</SKILL>",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: "USER_INPUT",
+      status: "DONE",
+      content: "/streams:status",
+    }),
+    JSON.stringify({
+      step_index: 4,
+      type: "USER_INPUT",
+      status: "DONE",
+      content: "/streams:name Measure / MeasureRef",
+    }),
+  ].join("\n");
+
+  const parsed = parseTranscriptText(lines, "trimmed");
+  assert.equal(parsed.userTurns, 1);
+  assert.equal(parsed.lastStepIndex, 4);
+  assert.deepEqual(parsed.messages, [
+    { role: "user", text: "Investigate PR #64 measure dimensions" },
+    { role: "assistant", text: "Summarized PR #64." },
+  ]);
+});
