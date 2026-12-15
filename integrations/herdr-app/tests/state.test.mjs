@@ -27,6 +27,7 @@ import {
   findActiveOrLaunchingSessionTarget,
   findTargetSpaceForStream,
   effectiveSessionStatus,
+  resolveDocumentViewerMode,
   buildReferenceItems,
   prepareNativeContent,
   groupHostStreams,
@@ -788,6 +789,539 @@ test("references cover pr, issue, link, document, and artifact kinds and hide dr
       argv: ["streams", "artifact", "view", `${session.key}/assessment.md`, "--mode", "less"],
     },
   });
+});
+
+test("resolveDocumentViewerMode handles local, remote, cross-machine, artifact, and explicit overrides", () => {
+  // Local documents
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      viewerMode: "system",
+      targetMachine: null,
+      activeMachine: null,
+    }),
+    "system"
+  );
+  // Local document viewed from a remote space still runs system opener on the local desktop.
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      viewerMode: "system",
+      targetMachine: null,
+      activeMachine: "retriever",
+    }),
+    "system"
+  );
+  // Explicit editor override on local doc while on local space.
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      explicitMode: "editor",
+      viewerMode: "system",
+      targetMachine: null,
+      activeMachine: null,
+    }),
+    "editor"
+  );
+  // Explicit editor override on cross-machine document still degrades to native (pane spawns on activeMachine).
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      explicitMode: "editor",
+      viewerMode: "editor",
+      targetMachine: "retriever",
+      activeMachine: null,
+    }),
+    "native"
+  );
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      explicitMode: "editor",
+      viewerMode: "system",
+      targetMachine: null,
+      activeMachine: "retriever",
+    }),
+    "native"
+  );
+  // Remote documents on same remote space
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      viewerMode: "system",
+      remoteViewerMode: null,
+      targetMachine: "retriever",
+      activeMachine: "retriever",
+    }),
+    "native"
+  );
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      viewerMode: "system",
+      remoteViewerMode: "hunk",
+      targetMachine: "retriever",
+      activeMachine: "retriever",
+    }),
+    "hunk"
+  );
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      viewerMode: "editor",
+      remoteViewerMode: null,
+      targetMachine: "retriever",
+      activeMachine: "retriever",
+    }),
+    "editor"
+  );
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      viewerMode: "editor",
+      remoteViewerMode: "native",
+      targetMachine: "retriever",
+      activeMachine: "retriever",
+    }),
+    "native"
+  );
+  // Explicit system on remote document or artifact always degrades to native.
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      explicitMode: "system",
+      viewerMode: "editor",
+      targetMachine: "retriever",
+      activeMachine: "retriever",
+    }),
+    "native"
+  );
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "artifact",
+      viewerMode: "system",
+      targetMachine: null,
+      activeMachine: null,
+    }),
+    "native"
+  );
+  // Cross-machine remote document with remoteViewerMode still degrades to native.
+  assert.equal(
+    resolveDocumentViewerMode({
+      kind: "document",
+      viewerMode: "system",
+      remoteViewerMode: "editor",
+      targetMachine: "retriever",
+      activeMachine: null,
+    }),
+    "native"
+  );
+});
+
+test("buildReferenceItems marks only documents external when externalDocuments=true", () => {
+  const session = normalizeSession(
+    makeSessionJson({
+      id: "s-ext",
+      stream_id: "st1",
+      references: {
+        "docs/spec.md": {
+          kind: "document",
+          name: "Spec",
+          purpose: "Local doc",
+          role: "brief",
+          status: "active",
+          manual: true,
+        },
+        "https://example.com/pr/1": {
+          kind: "link",
+          name: "PR",
+          purpose: "Web link",
+          role: "reference",
+          status: "active",
+          manual: true,
+        },
+      },
+      artifacts: {
+        "report.md": { description: "Artifact" },
+      },
+    })
+  );
+
+  const defaultItems = buildReferenceItems(session);
+  assert.equal(defaultItems.find((i) => i.kind === "document")?.external, false);
+  assert.equal(defaultItems.find((i) => i.kind === "link")?.external, true);
+  assert.equal(defaultItems.find((i) => i.kind === "artifact")?.external, false);
+
+  const externalItems = buildReferenceItems(session, { externalDocuments: true });
+  assert.equal(externalItems.find((i) => i.kind === "document")?.external, true);
+  assert.equal(externalItems.find((i) => i.kind === "link")?.external, true);
+  assert.equal(externalItems.find((i) => i.kind === "artifact")?.external, false);
+});
+
+test("openReference handles system mode, remote_mode forwarding, artifact fallback, overrides, and error reporting", async () => {
+  const execCalls = [];
+  let configPayload = {
+    herdr: {
+      viewer: { mode: "system", placement: "pane-right" },
+    },
+  };
+  let failSystemOpen = false;
+  const coord = new StreamsCoordinator({
+    exec: async (bin, args, opts) => {
+      execCalls.push({ bin, args, on: opts?.on ?? null });
+      if (args[0] === "config") {
+        return { code: 0, stdout: JSON.stringify(configPayload), stderr: "" };
+      }
+      if (args[0] === "session" && args[1] === "document" && args[2] === "view") {
+        if (failSystemOpen) {
+          return { code: 1, stdout: "", stderr: "open failed: no default app" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "session" && args[1] === "document" && args[2] === "read") {
+        return { code: 0, stdout: "# Remote Doc\n", stderr: "" };
+      }
+      if (args[0] === "artifact" && args[1] === "read") {
+        return { code: 0, stdout: "# Artifact Body\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    streamsBin: "/Users/test/.local/bin/streams",
+  });
+  coord.recordHostMachine("h-local", null);
+  coord.recordHostMachine("h-rem", "retriever");
+
+  const localDoc = {
+    kind: "document",
+    session: "h-local/pi/s1",
+    path: "docs/spec.md",
+    title: "spec.md",
+    filename: "spec.md",
+  };
+  const remoteDoc = {
+    kind: "document",
+    session: "h-rem/pi/s2",
+    path: "docs/remote.md",
+    title: "remote.md",
+    filename: "remote.md",
+  };
+  const localArt = {
+    kind: "artifact",
+    key: "h-local/pi/s1/notes.md",
+    title: "notes.md",
+    filename: "notes.md",
+  };
+
+  // 1. Local document in system mode executes local CLI with --mode system and creates no split pane or tab.
+  const ran = [];
+  coord.activeMachine = null;
+  const sysRes = await coord.openReference(localDoc, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    run: (cmd, arg) => ran.push({ cmd, arg }),
+  });
+  assert.deepEqual(sysRes, { ok: true, mode: "system" });
+  assert.deepEqual(ran, []);
+  assert.equal(coord.openReferences.size, 0);
+  const sysExec = execCalls.find(
+    (c) => c.args[0] === "session" && c.args[1] === "document" && c.args[2] === "view"
+  );
+  assert.deepEqual(sysExec, {
+    bin: "/Users/test/.local/bin/streams",
+    args: ["session", "document", "view", "h-local/pi/s1", "docs/spec.md", "--mode", "system"],
+    on: null,
+  });
+
+  // 2. System opener failure reports an action error cleanly without spawning a pane.
+  failSystemOpen = true;
+  const failRes = await coord.openReference(localDoc, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    run: (cmd, arg) => ran.push({ cmd, arg }),
+  });
+  assert.equal(failRes.ok, false);
+  assert.match(failRes.error, /no default app/);
+  assert.ok(coord.actionError);
+  assert.deepEqual(ran, []);
+  failSystemOpen = false;
+
+  // 3. Explicit Open in editor override on local doc still splits a terminal pane with --mode editor.
+  const overrideRes = await coord.openReference(localDoc, {
+    mode: "editor",
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    run: (cmd, arg) => ran.push({ cmd, arg }),
+  });
+  assert.equal(overrideRes.ok, true);
+  assert.equal(ran[0]?.cmd, "pane.split");
+  assert.deepEqual(ran[0]?.arg?.argv, [
+    "/Users/test/.local/bin/streams",
+    "session",
+    "document",
+    "view",
+    "h-local/pi/s1",
+    "docs/spec.md",
+    "--mode",
+    "editor",
+  ]);
+
+  // 4. Local artifact under system mode degrades to native viewer.
+  ran.length = 0;
+  const artRes = await coord.openReference(localArt, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    run: (cmd, arg) => ran.push({ cmd, arg }),
+  });
+  assert.equal(artRes.ok, true);
+  assert.equal(ran[0]?.cmd, "pane.split");
+  assert.equal(ran[0]?.arg?.mod, "streams");
+  assert.match(ran[0]?.arg?.props?.content ?? "", /Artifact Body/);
+
+  // 5. Remote document on its own remote space when mode=system and remote_mode is unset -> native viewer.
+  ran.length = 0;
+  coord.activeMachine = "retriever";
+  const remDefaultRes = await coord.openReference(remoteDoc, {
+    activeSpaceId: "retriever/sp1",
+    activeTabId: "retriever/tab1",
+    targetPaneId: "retriever/p1",
+    run: (cmd, arg) => ran.push({ cmd, arg }),
+  });
+  assert.equal(remDefaultRes.ok, true);
+  assert.equal(ran[0]?.cmd, "pane.split");
+  assert.equal(ran[0]?.arg?.mod, "streams");
+  assert.match(ran[0]?.arg?.props?.content ?? "", /Remote Doc/);
+
+  // 6. Updating config to remote_mode="hunk" via ensureConfig({ force: true }) forwards --mode hunk on remote space.
+  configPayload = {
+    herdr: {
+      viewer: { mode: "system", remote_mode: "hunk", placement: "pane-right" },
+    },
+  };
+  await coord.ensureConfig({ force: true });
+  assert.equal(coord.herdrConfig.viewer_remote_mode, "hunk");
+  ran.length = 0;
+  const remHunkRes = await coord.openReference(remoteDoc, {
+    activeSpaceId: "retriever/sp1",
+    activeTabId: "retriever/tab1",
+    targetPaneId: "retriever/p1",
+    run: (cmd, arg) => ran.push({ cmd, arg }),
+  });
+  assert.equal(remHunkRes.ok, true);
+  assert.equal(ran[0]?.cmd, "pane.split");
+  assert.deepEqual(ran[0]?.arg?.argv, [
+    "streams",
+    "session",
+    "document",
+    "view",
+    "h-rem/pi/s2",
+    "docs/remote.md",
+    "--mode",
+    "hunk",
+  ]);
+
+  // 7. Cross-machine remote document with remote_mode="hunk" degrades to native.
+  ran.length = 0;
+  coord.activeMachine = null;
+  const remCrossRes = await coord.openReference(remoteDoc, {
+    activeSpaceId: "sp1",
+    activeTabId: "tab1",
+    targetPaneId: "p1",
+    run: (cmd, arg) => ran.push({ cmd, arg }),
+  });
+  assert.equal(remCrossRes.ok, true);
+  assert.equal(ran[0]?.cmd, "pane.split");
+  assert.equal(ran[0]?.arg?.mod, "streams");
+});
+
+test("ensureConfig awaits active reloads across both completion orders and mid-reload clicks", async () => {
+  // 1. Replacement completes first, then superseded startup read finishes without overwriting.
+  const pendingResolvers = [];
+  let configCalls = 0;
+  const execLog = [];
+  const coord = new StreamsCoordinator({
+    exec: async (_bin, args) => {
+      execLog.push(args);
+      if (args[0] === "config") {
+        configCalls += 1;
+        return new Promise((resolve) => pendingResolvers.push(resolve));
+      }
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+  });
+  coord.recordHostMachine("h-local", null);
+
+  const firstRead = coord.ensureConfig();
+  const forcedRead = coord.ensureConfig({ force: true });
+  assert.equal(configCalls, 2);
+
+  pendingResolvers[1]({
+    code: 0,
+    stdout: JSON.stringify({ herdr: { viewer: { mode: "system", remote_mode: "less", placement: "tab" } } }),
+    stderr: "",
+  });
+  await forcedRead;
+  assert.equal(coord.herdrConfig.viewer_mode, "system");
+  assert.equal(coord.herdrConfig.viewer_remote_mode, "less");
+
+  pendingResolvers[0]({
+    code: 0,
+    stdout: JSON.stringify({ herdr: { viewer: { mode: "editor", placement: "pane-right" } } }),
+    stderr: "",
+  });
+  const firstResult = await firstRead;
+  assert.equal(firstResult.viewer_mode, "system");
+  assert.equal(coord.herdrConfig.viewer_mode, "system");
+  assert.equal(coord.herdrConfig.viewer_remote_mode, "less");
+
+  // Subsequent non-forced call uses cache with zero extra subprocesses.
+  await coord.ensureConfig();
+  assert.equal(configCalls, 2);
+
+  // 2. Active reload from "system" -> "editor": a document click arriving mid-reload awaits the
+  //    in-flight reload and dispatches a split pane instead of stale "--mode system".
+  const reloadFromSystem = coord.ensureConfig({ force: true });
+  assert.equal(configCalls, 3);
+  const ran = [];
+  const clickPromise = coord.openReference(
+    {
+      kind: "document",
+      session: "h-local/pi/s1",
+      path: "docs/plan.md",
+      title: "plan.md",
+      filename: "plan.md",
+    },
+    {
+      activeSpaceId: "sp1",
+      activeTabId: "tab1",
+      targetPaneId: "p1",
+      run: (cmd, arg) => ran.push({ cmd, arg }),
+    }
+  );
+  // Before reload completes, neither pane.split nor --mode system has run.
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(ran.length, 0);
+  assert.equal(
+    execLog.some((a) => a[0] === "session" && a[1] === "document" && a[2] === "view"),
+    false
+  );
+
+  pendingResolvers[2]({
+    code: 0,
+    stdout: JSON.stringify({ herdr: { viewer: { mode: "editor", placement: "pane-right" } } }),
+    stderr: "",
+  });
+  await reloadFromSystem;
+  const clickRes = await clickPromise;
+  assert.equal(clickRes.ok, true);
+  assert.equal(ran[0]?.cmd, "pane.split");
+  assert.equal(
+    execLog.some((a) => a[0] === "session" && a[1] === "document" && a[2] === "view"),
+    false
+  );
+
+  // 3. Reverse completion order: superseded startup read completes BEFORE its replacement;
+  //    a caller awaiting the startup read must still wait for and observe the replacement.
+  const resolvers2 = [];
+  const coord2 = new StreamsCoordinator({
+    exec: async (_bin, args) => {
+      if (args[0] === "config") {
+        return new Promise((resolve) => resolvers2.push(resolve));
+      }
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+  });
+  const startupRead = coord2.ensureConfig();
+  const replacementRead = coord2.ensureConfig({ force: true });
+  let startupSettled = false;
+  const startupWatcher = startupRead.then((cfg) => {
+    startupSettled = true;
+    return cfg;
+  });
+
+  // Resolve superseded startup read FIRST while replacement is still pending.
+  resolvers2[0]({
+    code: 0,
+    stdout: JSON.stringify({ herdr: { viewer: { mode: "editor", placement: "pane-right" } } }),
+    stderr: "",
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(startupSettled, false, "superseded startup read must await pending replacement");
+
+  resolvers2[1]({
+    code: 0,
+    stdout: JSON.stringify({ herdr: { viewer: { mode: "system", placement: "pane-right" } } }),
+    stderr: "",
+  });
+  const [startupCfg, replacementCfg] = await Promise.all([startupWatcher, replacementRead]);
+  assert.equal(startupCfg.viewer_mode, "system");
+  assert.equal(replacementCfg.viewer_mode, "system");
+});
+
+test("observe keeps config cached across stale and background force refreshes, reloading only on reloadConfig=true", async () => {
+  const s1 = makeSessionJson({ id: "s1", stream_id: "st1", title: "Work" });
+  const st1 = makeStreamJson({ id: "st1", title: "Main", sessions: [s1] });
+  let configCalls = 0;
+  let currentMode = "editor";
+  const coord = new StreamsCoordinator({
+    staleFallbackMs: 1000,
+    exec: async (_bin, args) => {
+      if (args[0] === "config") {
+        configCalls += 1;
+        return {
+          code: 0,
+          stdout: JSON.stringify({ herdr: { viewer: { mode: currentMode, placement: "pane-right" } } }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "session" && args[1] === "show") {
+        return { code: 0, stdout: JSON.stringify(s1), stderr: "" };
+      }
+      if (args[0] === "stream" && args[1] === "show") {
+        return { code: 0, stdout: JSON.stringify(st1), stderr: "" };
+      }
+      if (args[0] === "stream" && args[1] === "list") {
+        return { code: 0, stdout: JSON.stringify({ items: [st1], unreadable: [] }), stderr: "" };
+      }
+      return { code: 0, stdout: "{}", stderr: "" };
+    },
+  });
+
+  const snap = {
+    activeSpace: { id: "sp1", machine: null, tabs: [{ id: "tab1" }] },
+    activeTabId: "tab1",
+    visibleTerminals: ["t1"],
+    focusedTerminal: "t1",
+    terminalList: [
+      { address: "t1", state: "live", labels: { [LABEL_SESSION]: s1.key, [LABEL_STREAM]: st1.key } },
+    ],
+    panes: [{ pane: "p1", tab: "tab1", terminal: "t1", program: { key: "pi", agent: true } }],
+    agents: [{ address: "t1", app: "pi", program: { key: "pi", agent: true } }],
+  };
+
+  // Initial observe loads config once.
+  await coord.observe({ ...snap, now: 1000 });
+  assert.equal(configCalls, 1);
+  assert.equal(coord.herdrConfig.viewer_mode, "editor");
+
+  // Unforced observation past staleFallbackMs refreshes records but MUST NOT re-read config.
+  currentMode = "system";
+  await coord.observe({ ...snap, now: 5000 });
+  assert.equal(configCalls, 1);
+  assert.equal(coord.herdrConfig.viewer_mode, "editor");
+
+  // Background timer force refresh (reloadConfig omitted/false) MUST NOT re-read config.
+  await coord.observe({ ...snap, force: true, now: 6000 });
+  assert.equal(configCalls, 1);
+  assert.equal(coord.herdrConfig.viewer_mode, "editor");
+
+  // Explicit user Refresh (reloadConfig: true) re-reads config and applies the new viewer mode.
+  await coord.observe({ ...snap, force: true, reloadConfig: true, now: 7000 });
+  assert.equal(configCalls, 2);
+  assert.equal(coord.herdrConfig.viewer_mode, "system");
 });
 
 test("prepareNativeContent rejects binary content and truncates oversized text", () => {

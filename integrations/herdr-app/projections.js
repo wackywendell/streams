@@ -1820,11 +1820,54 @@ function formatHostPath(url) {
 }
 
 /**
+ * Resolve the effective viewer mode for a Document or Artifact reference.
+ *
+ * Precedence:
+ * 1. Explicit override (`explicitMode`, e.g. `⋮ → Open in editor`) takes priority over config.
+ * 2. Otherwise remote targets (`targetMachine !== null`) use `remoteViewerMode` if set, falling
+ *    back to `viewerMode` (or `"native"` when `viewerMode === "system"`).
+ * 3. Local targets (`targetMachine === null`) use `viewerMode`.
+ *
+ * Structural guards apply after resolution (including after explicit overrides):
+ * - Artifacts and remote targets cannot use `"system"` and degrade to `"native"`.
+ * - Terminal modes (`editor`, `less`, `hunk`) require `targetMachine === activeMachine`, because
+ *   terminal panes spawn on `activeMachine`; cross-machine targets degrade to `"native"`.
+ * - Local `"system"` (`targetMachine === null` and non-artifact) runs on the local desktop even
+ *   while viewing from a remote space.
+ */
+export function resolveDocumentViewerMode({
+  kind = "document",
+  explicitMode = null,
+  viewerMode = "editor",
+  remoteViewerMode = null,
+  targetMachine = null,
+  activeMachine = null,
+} = {}) {
+  const isRemote = targetMachine !== null;
+  let effectiveMode;
+  if (explicitMode) {
+    effectiveMode = explicitMode;
+  } else if (isRemote) {
+    effectiveMode = remoteViewerMode ?? (viewerMode === "system" ? "native" : viewerMode);
+  } else {
+    effectiveMode = viewerMode;
+  }
+
+  if (effectiveMode === "system" && (kind === "artifact" || isRemote)) {
+    return "native";
+  }
+  if (effectiveMode !== "native" && effectiveMode !== "system" && targetMachine !== activeMachine) {
+    return "native";
+  }
+  return effectiveMode;
+}
+
+/**
  * Build the sidebar References list from the **focused Session's** format-6 `references` map
  * (hiding `status === "dropped"`) and its `artifacts` map.
  * Returns `[]` when no Session is focused.
  */
-export function buildReferenceItems(session) {
+export function buildReferenceItems(session, { externalDocuments = false } = {}) {
   if (!session || typeof session !== "object") return [];
   const items = [];
 
@@ -1864,7 +1907,7 @@ export function buildReferenceItems(session) {
         location,
         description: purpose,
         monoTitle: !name,
-        external: false,
+        external: Boolean(externalDocuments),
         sessionKey: session.key,
         streamKey: session.stream ?? null,
         refKey,

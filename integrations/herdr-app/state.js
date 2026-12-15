@@ -33,6 +33,7 @@ import {
   computeObservationKey,
   prepareNativeContent,
   referenceKey,
+  resolveDocumentViewerMode,
   dispatchReferencePresentation,
   parseJsonSafe,
   extractCliError,
@@ -103,12 +104,14 @@ export class StreamsCoordinator {
 
     this.configLoaded = false;
     this.configPromise = null;
+    this._configGen = 0;
     this.tabNaming = true;
     this.workspaceNaming = true;
     this.herdrConfig = {
       tab_naming: true,
       workspace_naming: true,
       viewer_mode: "editor",
+      viewer_remote_mode: null,
       viewer_placement: "pane-right",
     };
 
@@ -862,24 +865,32 @@ export class StreamsCoordinator {
     return this.dismissedReportErrors.get(reportError.terminal) === reportError.message;
   }
 
-  /** Read `streams config get herdr --json` once from the local desktop running herdr-app. */
-  async ensureConfig() {
-    if (this.configLoaded) return this.herdrConfig;
-    if (this.configPromise) return this.configPromise;
-    this.configPromise = (async () => {
+  /** Read `streams config get herdr --json` from the local desktop running herdr-app. */
+  async ensureConfig({ force = false } = {}) {
+    if (!force) {
+      if (this.configPromise) return this.configPromise;
+      if (this.configLoaded) return this.herdrConfig;
+    }
+    const gen = ++this._configGen;
+    const promise = (async () => {
       try {
         const out = await this.runExec(this.streamsBinFor(null), ["config", "get", "herdr", "--json"]);
+        if (gen !== this._configGen) {
+          return this.configPromise ?? this.herdrConfig;
+        }
         if (out.code === 0) {
           const parsed = parseJsonSafe(out.stdout);
           const herdr = parsed?.herdr ?? parsed ?? {};
           const tabNaming = herdr?.naming?.tab ?? herdr?.tab_naming ?? true;
           const workspaceNaming = herdr?.naming?.workspace ?? herdr?.workspace_naming ?? true;
           const viewerMode = herdr?.viewer?.mode ?? herdr?.viewer_mode ?? "editor";
+          const viewerRemoteMode = herdr?.viewer?.remote_mode ?? null;
           const viewerPlacement = herdr?.viewer?.placement ?? herdr?.viewer_placement ?? "pane-right";
           this.herdrConfig = {
             tab_naming: Boolean(tabNaming),
             workspace_naming: Boolean(workspaceNaming),
             viewer_mode: viewerMode,
+            viewer_remote_mode: viewerRemoteMode,
             viewer_placement: viewerPlacement,
           };
           this.tabNaming = this.herdrConfig.tab_naming;
@@ -888,12 +899,18 @@ export class StreamsCoordinator {
       } catch {
         // Keep defaults if config read fails
       } finally {
-        this.configLoaded = true;
-        this.configPromise = null;
+        if (gen === this._configGen) {
+          this.configLoaded = true;
+          this.configPromise = null;
+        }
+      }
+      if (gen !== this._configGen) {
+        return this.configPromise ?? this.herdrConfig;
       }
       return this.herdrConfig;
     })();
-    return this.configPromise;
+    this.configPromise = promise;
+    return promise;
   }
 
   publishSharedTerminals(running = this._lastRunning) {
@@ -1914,6 +1931,7 @@ export class StreamsCoordinator {
     agents = [],
     machineList,
     force = false,
+    reloadConfig = false,
     contextSynced = false,
     now = Date.now(),
   }) {
@@ -1976,6 +1994,7 @@ export class StreamsCoordinator {
 
     if (
       !force &&
+      !reloadConfig &&
       !stale &&
       (key === this.lastCompletedKey ||
         key === this.lastFailedKey ||
@@ -1991,6 +2010,7 @@ export class StreamsCoordinator {
       agents,
       key,
       force: force || stale,
+      reloadConfig,
       now,
     });
   }
@@ -2007,6 +2027,7 @@ export class StreamsCoordinator {
     agents = [],
     key,
     force = false,
+    reloadConfig = false,
     now = Date.now(),
   }) {
     const activeMachine = observation.activeSpace?.machine ?? null;
@@ -2022,7 +2043,7 @@ export class StreamsCoordinator {
 
     const promise = (async () => {
       try {
-        await this.ensureConfig();
+        await this.ensureConfig({ force: reloadConfig });
         if (gen !== this.readGeneration) return null;
 
         // If the active remote machine is offline or still loading, record list error and keep
@@ -2271,7 +2292,6 @@ export class StreamsCoordinator {
       return { ok: false, error: "reference has no URL" };
     }
 
-    const effectiveMode = mode ?? this.herdrConfig.viewer_mode ?? "editor";
     const effectivePlacement = placement ?? this.herdrConfig.viewer_placement ?? "pane-right";
     const title = reference.title ?? reference.filename ?? "";
     const filename = reference.filename ?? title;
@@ -2328,12 +2348,26 @@ export class StreamsCoordinator {
       return { ok: false, error: msg };
     }
 
-    // Cross-machine preview (e.g. viewing a remote Session's document while on a local space)
-    // cannot split the active space's pane into the owning machine, so fall back to native mode.
-    const runMode =
-      effectiveMode !== "native" && targetMachine !== this.activeMachine
-        ? "native"
-        : effectiveMode;
+    const runMode = resolveDocumentViewerMode({
+      kind: reference.kind,
+      explicitMode: mode ?? null,
+      viewerMode: this.herdrConfig.viewer_mode ?? "editor",
+      remoteViewerMode: this.herdrConfig.viewer_remote_mode ?? null,
+      targetMachine,
+      activeMachine: this.activeMachine,
+    });
+
+    if (runMode === "system") {
+      const out = await this.runExec(this.streamsBinFor(null), [...viewArgs, "--mode", "system"]);
+      if (out.code !== 0) {
+        const msg = extractCliError(out, "could not open document").message;
+        this.reportActionError(`Could not open ${title || reference.kind}`, msg);
+        return { ok: false, error: msg };
+      }
+      this.actionError = null;
+      this.notifyViews();
+      return { ok: true, mode: "system" };
+    }
 
     if (runMode === "native") {
       const out = await this.runExec(this.streamsBinFor(targetMachine), readArgs, {
@@ -2421,8 +2455,10 @@ export class StreamsCoordinator {
       }
     }
 
+    const shouldForwardMode =
+      Boolean(mode) || (targetMachine !== null && this.herdrConfig.viewer_remote_mode != null);
     const launchArgs =
-      mode && runMode !== "native" ? [...viewArgs, "--mode", runMode] : viewArgs;
+      shouldForwardMode && runMode !== "native" ? [...viewArgs, "--mode", runMode] : viewArgs;
     const beforePaneIds =
       refKey && livePanesNow ? new Set(livePanesNow.map((p) => p?.pane).filter(Boolean)) : null;
 

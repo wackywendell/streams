@@ -1019,3 +1019,221 @@ test("Session view Move button, Space-aware Move popover with Create New Stream,
   await sidebar.close();
   resetRuntimeStateForTest();
 });
+
+test("UI smoke: Session view shows ↗ only on confirmed local document rows in system mode", async () => {
+  resetRuntimeStateForTest();
+  const collectText = (node, out = []) => {
+    if (typeof node === "string") out.push(node);
+    else if (node && Array.isArray(node._children)) {
+      for (const child of node._children) collectText(child, out);
+    }
+    return out;
+  };
+  const makeDocSession = (hostId, id, title) => ({
+    key: `${hostId}/pi/${id}`,
+    host_id: hostId,
+    id,
+    stream_id: "st1",
+    stream: `${hostId}/st1`,
+    title,
+    status: "active",
+    recap: "Checking docs",
+    recap_short: "Checking docs",
+    next: null,
+    next_short: null,
+    references: {
+      "docs/plan.md": {
+        kind: "document",
+        name: "Plan",
+        purpose: "Design plan",
+        role: "brief",
+        status: "active",
+        manual: true,
+      },
+    },
+    artifacts: {},
+    updated_at_ms: Date.now(),
+    detail: true,
+  });
+
+  const localSess = makeDocSession("h-local", "s-local", "Local Session");
+  const remoteSess = makeDocSession("h-rem", "s-rem", "Remote Session");
+  const unmappedSess = makeDocSession("h-unknown", "s-unmapped", "Unmapped Session");
+  const stLocal = {
+    key: "h-local/st1",
+    host_id: "h-local",
+    id: "st1",
+    title: "Local Stream",
+    status: "active",
+    sessions: [localSess],
+    sessionKeys: [localSess.key],
+    active_sessions: 1,
+    total_sessions: 1,
+    last_activity_ms: Date.now(),
+    unreadable: [],
+    detail: true,
+  };
+  const stRemote = {
+    key: "h-rem/st1",
+    host_id: "h-rem",
+    id: "st1",
+    title: "Remote Stream",
+    status: "active",
+    sessions: [remoteSess],
+    sessionKeys: [remoteSess.key],
+    active_sessions: 1,
+    total_sessions: 1,
+    last_activity_ms: Date.now(),
+    unreadable: [],
+    detail: true,
+  };
+  const stUnmapped = {
+    key: "h-unknown/st1",
+    host_id: "h-unknown",
+    id: "st1",
+    title: "Unmapped Stream",
+    status: "active",
+    sessions: [unmappedSess],
+    sessionKeys: [unmappedSess.key],
+    active_sessions: 1,
+    total_sessions: 1,
+    last_activity_ms: Date.now(),
+    unreadable: [],
+    detail: true,
+  };
+
+  for (const s of [localSess, remoteSess, unmappedSess]) coordinator.sessions.set(s.key, s);
+  for (const st of [stLocal, stRemote, stUnmapped]) coordinator.streams.set(st.key, st);
+  coordinator.recordHostMachine("h-local", null);
+  coordinator.recordHostMachine("h-rem", "retriever");
+  coordinator.herdrConfig = {
+    ...coordinator.herdrConfig,
+    viewer_mode: "system",
+  };
+  coordinator.configLoaded = true;
+  coordinator.lastCompletedAt = Date.now();
+
+  mockEnv.commandResolvers = [];
+  mockEnv.spaces = [{ id: "sp1", machine: null, active: true, tabs: [{ id: "tab1", active: true, name: "tab" }] }];
+  mockEnv.panes = [
+    { pane: "p1", tab: "tab1", terminal: "t1", focused: true, cwd: "/Users/test/repo", program: { key: "pi", name: "pi", agent: true } },
+  ];
+  mockEnv.agents = [{ address: "t1", app: "pi", program: { key: "pi", agent: true } }];
+  mockEnv.focused = { pane: "p1" };
+  mockEnv.layout = {
+    id: "root",
+    type: "row",
+    children: [
+      {
+        id: "panel",
+        type: "column",
+        hidden: false,
+        children: [
+          {
+            id: "panel-body",
+            type: "stack",
+            active: "streams",
+            children: [{ id: "streams", type: "block", content: { mod: "streams" } }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const cx = makeCx();
+  mockEnv.props = { label: "Streams" };
+  const sidebar = new StreamsMod();
+  sidebar.init(mockEnv.props, cx);
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 1. Confirmed local Session document row renders ↗ in system mode.
+  mockEnv.terminals = [
+    { address: "t1", state: "live", labels: { [LABEL_SESSION]: localSess.key, [LABEL_STREAM]: stLocal.key } },
+  ];
+  coordinator.preferredView = "session";
+  let tree = sidebar.render(cx);
+  let docRow = findEl(tree, "doc-docs/plan.md");
+  assert.ok(docRow, "Local document row should render");
+  assert.ok(collectText(docRow).includes("↗"), "Local document row should display ↗ in system mode");
+
+  // 2. Remote Session document row omits ↗ even when viewer_mode === "system".
+  mockEnv.terminals = [
+    { address: "t1", state: "live", labels: { [LABEL_SESSION]: remoteSess.key, [LABEL_STREAM]: stRemote.key } },
+  ];
+  tree = sidebar.render(cx);
+  docRow = findEl(tree, "doc-docs/plan.md");
+  assert.ok(docRow, "Remote document row should render");
+  assert.equal(collectText(docRow).includes("↗"), false, "Remote document row must omit ↗");
+
+  // 3. Unmapped third-host Session document row also omits ↗ on a local Space.
+  mockEnv.terminals = [
+    { address: "t1", state: "live", labels: { [LABEL_SESSION]: unmappedSess.key, [LABEL_STREAM]: stUnmapped.key } },
+  ];
+  tree = sidebar.render(cx);
+  docRow = findEl(tree, "doc-docs/plan.md");
+  assert.ok(docRow, "Unmapped-host document row should render");
+  assert.equal(collectText(docRow).includes("↗"), false, "Unmapped-host document row must omit ↗");
+
+  // 4. Local Session document row omits ↗ when viewer_mode is not "system".
+  coordinator.herdrConfig = { ...coordinator.herdrConfig, viewer_mode: "editor" };
+  mockEnv.terminals = [
+    { address: "t1", state: "live", labels: { [LABEL_SESSION]: localSess.key, [LABEL_STREAM]: stLocal.key } },
+  ];
+  tree = sidebar.render(cx);
+  docRow = findEl(tree, "doc-docs/plan.md");
+  assert.ok(docRow, "Local document row should render in editor mode");
+  assert.equal(collectText(docRow).includes("↗"), false, "Local document row must omit ↗ in editor mode");
+
+  // 5. Clicking Refresh (↻) and delivering `streams.refresh` both pass `reloadConfig: true`,
+  //    re-reading `streams config get herdr --json` and toggling ↗ accordingly.
+  const origExec = mockEnv.exec;
+  let configCalls = 0;
+  let servedMode = "system";
+  mockEnv.exec = async (_bin, args) => {
+    if (args[0] === "config" && args[1] === "get" && args[2] === "herdr") {
+      configCalls += 1;
+      return {
+        code: 0,
+        stdout: JSON.stringify({ herdr: { viewer: { mode: servedMode, placement: "pane-right" } } }),
+        stderr: "",
+      };
+    }
+    if (args[0] === "session" && args[1] === "show") {
+      return { code: 0, stdout: JSON.stringify(localSess), stderr: "" };
+    }
+    if (args[0] === "stream" && args[1] === "show") {
+      return { code: 0, stdout: JSON.stringify(stLocal), stderr: "" };
+    }
+    return { code: 0, stdout: JSON.stringify({ items: [stLocal], unreadable: [] }), stderr: "" };
+  };
+  try {
+    const refreshBtn = findEl(tree, "streams-refresh");
+    assert.ok(refreshBtn, "Sidebar header should render Refresh button");
+    refreshBtn.handlers.click({}, cx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(configCalls, 1, "Clicking Refresh button must re-read herdr config");
+    assert.equal(coordinator.herdrConfig.viewer_mode, "system");
+    tree = sidebar.render(cx);
+    docRow = findEl(tree, "doc-docs/plan.md");
+    assert.ok(collectText(docRow).includes("↗"), "↗ should appear after Refresh reloads system mode");
+
+    servedMode = "editor";
+    const waiters = mockEnv.commandResolvers.splice(0);
+    for (const resolve of waiters) resolve("refresh");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(configCalls, 2, "Delivering streams.refresh must re-read herdr config");
+    assert.equal(coordinator.herdrConfig.viewer_mode, "editor");
+    tree = sidebar.render(cx);
+    docRow = findEl(tree, "doc-docs/plan.md");
+    assert.equal(
+      collectText(docRow).includes("↗"),
+      false,
+      "↗ should clear after streams.refresh reloads editor mode"
+    );
+  } finally {
+    mockEnv.exec = origExec;
+  }
+
+  await sidebar.close();
+  resetRuntimeStateForTest();
+});

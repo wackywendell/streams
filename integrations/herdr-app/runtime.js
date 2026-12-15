@@ -183,7 +183,7 @@ export function handleStreamsCommand(view, cx, command, rawProps = {}) {
     return toggleStreamsPanel(rawProps);
   }
   if (command === "refresh") {
-    scheduleObserve(view, cx, collectSnapshot(), { force: true });
+    scheduleObserve(view, cx, collectSnapshot(), { force: true, reloadConfig: true });
     return true;
   }
   if (command === "move") {
@@ -485,6 +485,7 @@ export function syncActiveTabName(snap) {
 export function scheduleObserve(view, cx, snap, opts = {}) {
   if (checking()) return;
   const force = typeof opts === "boolean" ? opts : Boolean(opts?.force);
+  const reloadConfig = typeof opts === "object" && Boolean(opts?.reloadConfig);
   const live = typeof opts === "object" ? opts?.live ?? null : null;
   syncConfiguredBin();
   const win = herdrWindow();
@@ -501,6 +502,7 @@ export function scheduleObserve(view, cx, snap, opts = {}) {
     Date.now() - coordinator.lastCompletedAt >= coordinator.staleFallbackMs;
   if (
     !force &&
+    !reloadConfig &&
     !((windowActivated || windowRevealed) && stale) &&
     obsKey === lastScheduledObsKey &&
     (coordinator.lastCompletedAt > 0 ||
@@ -515,6 +517,7 @@ export function scheduleObserve(view, cx, snap, opts = {}) {
     await coordinator.observe({
       ...snap,
       force,
+      reloadConfig,
       contextSynced: view._role === "sidebar",
     });
     syncActiveTabName(collectSnapshot());

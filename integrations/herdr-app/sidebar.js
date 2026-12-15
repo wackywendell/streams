@@ -186,7 +186,10 @@ export function renderSidebar(view, cx) {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip(isRefreshing ? "Refreshing…" : "Refresh")
           .on_click((_e, clickCx) => {
-            scheduleObserve(view, clickCx, collectSnapshot(), { force: true });
+            scheduleObserve(view, clickCx, collectSnapshot(), {
+              force: true,
+              reloadConfig: true,
+            });
             clickCx.notify();
           })
           .child(isRefreshing ? refreshIcon.spin(900) : refreshIcon);

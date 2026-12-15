@@ -104,7 +104,7 @@ The herdr-app mod reaches Streams through `integration describe`, `integration r
 - A missing key fails. A partial key that matches several records lists their full keys and changes nothing.
 - An edit fails as a whole and writes nothing when it names an unknown, read-only or computed field, when its `before` has different keys from `changes`, or when it has no `before` and a value with a member missing.
 - An edit of a record owned by another host fails. Only the owning host writes a record.
-- Changing `catalog.root` or a `herdr` setting while the herdr-app mod runs needs an app reload. This is a written step with no code behind it, because a person makes these changes on purpose and rarely.
+- Changing `catalog.root` while the herdr-app mod runs needs an app reload. Changing a `herdr` setting (such as `herdr.viewer.mode` or `herdr.viewer.remote_mode`) takes effect on explicit Refresh (`↻` or `streams.refresh`) or an app reload.
 - `session resume`, `artifact read`, `artifact view`, `session document read` and `session document view` reject `--json` before they start anything.
 - `session resume` makes no check that the Session already runs elsewhere. A person runs it while watching, and the docs give the check as a written step.
 - Two catalogs on one machine, such as a development build beside the installed one, share hc labels unless each has its own hc core. The docs say to give each its own core.
@@ -495,9 +495,9 @@ A document reference resolves to `directory` joined with its path. The file must
 Two commands open a document, as `artifact read` and `artifact view` open an artifact:
 
 - `session document read SESSION PATH` prints the file's exact bytes.
-- `session document view SESSION PATH` takes over the terminal with the viewer that `herdr.viewer.mode` names: the editor, `less` or `hunk`.
+- `session document view SESSION PATH [--mode <editor|less|hunk|system>]` opens the file with the viewer that `--mode` or `herdr.viewer.mode` names: the editor, `less`, `hunk`, or the OS default opener (`system`).
 
-The mod's runtime cannot read files, so its native viewer shows what `session document read` or `artifact read` prints. The mod refuses binary or non-UTF-8 content and cuts long content, the checks `prepare_native_content` in `src/cli/integration.rs` makes today. Otherwise the mod opens a pane running `session document view` or `artifact view`. Both commands resolve the path with `documents::locate` when they run, so a person and the mod get the same file or the same reason from them. The work card opens the full path its last refresh gave, as `docs/session-references.md` describes, so its containment check holds as of that refresh.
+The mod's runtime cannot read files, so its native viewer shows what `session document read` or `artifact read` prints. The mod refuses binary or non-UTF-8 content and cuts long content, the checks `prepare_native_content` in `src/cli/integration.rs` makes today. When a local document resolves to `system` mode, the mod invokes `session document view --mode system` directly on the desktop without spawning a split pane. Otherwise the mod opens a pane running `session document view` or `artifact view` (passing `--mode` when explicitly overridden or when `herdr.viewer.remote_mode` applies). Both commands resolve the path with `documents::locate` when they run, so a person and the mod get the same file or the same reason from them. The work card opens the full path its last refresh gave, as `docs/session-references.md` describes, so its containment check holds as of that refresh.
 
 Moving a worktree means running `session edit --directory NEW` for each of its Sessions. The README gives that step, and the steps for recreating a deleted worktree from `directory.repository`.
 

@@ -8,6 +8,8 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
+#[cfg(target_os = "macos")]
+use streams::process::{NativeProcessRunner, ProcessRequest, ProcessRunner};
 use streams::{config::ViewerMode, runtime::launch::resolve_executable};
 use strum::VariantNames;
 #[allow(dead_code)]
@@ -106,9 +108,127 @@ pub(super) fn resolve_viewer_mode(
     }
 }
 
+/// Environment variables forwarded to the OS default opener (`open` / `xdg-open`).
+const SYSTEM_OPENER_ENV_KEYS: [&str; 6] = [
+    "HOME",
+    "PATH",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+fn filtered_system_opener_env(
+    environment: &BTreeMap<String, String>,
+) -> BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    environment
+        .iter()
+        .filter(|(key, _)| SYSTEM_OPENER_ENV_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn open_with_system_target_macos(
+    runner: &dyn ProcessRunner,
+    environment: &BTreeMap<String, String>,
+    target: &str,
+) -> Result<()> {
+    let env = filtered_system_opener_env(environment);
+    runner
+        .run(&ProcessRequest {
+            program: "/usr/bin/open".into(),
+            args: vec![target.into()],
+            cwd: None,
+            input: None,
+            env,
+            allowed: vec![0],
+            timeout: 3.0,
+        })
+        .map(|_| ())
+        .map_err(|error| CliError::message(error.message))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn spawn_detached_with_early_check(mut cmd: Command, label: &str) -> Result<()> {
+    use std::{
+        os::unix::process::CommandExt,
+        time::{Duration, Instant},
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| CliError::message(format!("{label} failed to start: {error}")))?;
+    // Poll briefly so immediate opener errors (missing DISPLAY, no handler) are reported
+    // explicitly, while still allowing foreground desktop viewers to stay alive detached.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(CliError::message(format!("{label} exited with {status}")));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // Reap long-lived viewers on a background thread so long-lived hosts
+                    // (e.g. classic card panes) never accumulate zombie processes.
+                    let _ = std::thread::Builder::new()
+                        .name(format!("{label}-reaper"))
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                return Err(CliError::message(format!("{label} wait failed: {error}")));
+            }
+        }
+    }
+}
+
+/// Open a local file path or validated web URL with the platform's default desktop opener.
+///
+/// On macOS, delegates to `/usr/bin/open` through `NativeProcessRunner` (3 s timeout) because
+/// LaunchServices detaches the desktop app immediately and `/usr/bin/open` exits with status
+/// and stderr. On Linux, spawns `xdg-open` detached (`process_group(0)`, `Stdio::null()`) with
+/// a brief early-exit check and background reaping so foreground viewers are never terminated
+/// after launch and long-lived hosts do not leak zombies.
+pub(super) fn open_with_system_target(
+    environment: &BTreeMap<String, String>,
+    target: &str,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        open_with_system_target_macos(&NativeProcessRunner, environment, target)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let env = filtered_system_opener_env(environment);
+        let program = resolve_executable("xdg-open", environment, Path::new("/"))
+            .map_err(|_| CliError::message("xdg-open is unavailable"))?;
+        let mut cmd = Command::new(program);
+        cmd.arg(target).env_clear().envs(env);
+        spawn_detached_with_early_check(cmd, "xdg-open")
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (environment, target);
+        Err(CliError::message(
+            "system opener is only supported on macOS and Linux",
+        ))
+    }
+}
+
 /// View in-memory bytes (e.g. a catalog artifact) in the configured terminal viewer.
 ///
-/// For `less` / `native`, pipes directly to `less` without writing a temp file.
+/// For `less` / `native` / `system`, pipes directly to `less` without writing a temp file.
 /// For `editor` / `hunk`, materializes a read-only (`0o444`) copy inside a private
 /// `TempDir` preserving the validated filename for syntax highlighting so the editor
 /// can never mutate catalog artifact storage.
@@ -121,7 +241,7 @@ pub(super) fn view_bytes(
     kind: &str,
 ) -> Result<()> {
     match mode {
-        ViewerMode::Less | ViewerMode::Native => {
+        ViewerMode::Less | ViewerMode::Native | ViewerMode::System => {
             let program = resolve_executable("less", environment, cwd)
                 .map_err(|_| CliError::message("less is unavailable"))?;
             show(&program, content, kind)
@@ -148,7 +268,7 @@ pub(super) fn view_bytes(
     }
 }
 
-/// Open an existing regular file in the configured terminal viewer (`editor`, `less`, or `hunk`).
+/// Open an existing regular file in the configured viewer (`editor`, `less`, `hunk`, or `system`).
 pub(super) fn view_file(
     mode: ViewerMode,
     environment: &BTreeMap<String, String>,
@@ -188,6 +308,12 @@ pub(super) fn view_file(
                 return Err(CliError::message(format!("hunk exited with {status}")));
             }
             Ok(())
+        }
+        ViewerMode::System => {
+            let target = path
+                .to_str()
+                .ok_or_else(|| CliError::message("document path must be valid UTF-8"))?;
+            open_with_system_target(environment, target)
         }
     }
 }
@@ -349,6 +475,206 @@ mod tests {
             resolve_viewer_mode(Some("editor"), ViewerMode::Native).unwrap(),
             ViewerMode::Editor
         );
+        assert_eq!(
+            resolve_viewer_mode(Some("system"), ViewerMode::Editor).unwrap(),
+            ViewerMode::System
+        );
         assert!(resolve_viewer_mode(Some("bogus"), ViewerMode::Editor).is_err());
+    }
+
+    #[test]
+    fn view_bytes_system_mode_falls_back_to_less_via_stdin() {
+        use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let out_file = root.join("less-system-capture.txt");
+        let fake_less = root.join("less");
+        let script = format!("#!/bin/sh\ncat > \"{}\"\n", out_file.display());
+        fs::write(&fake_less, script).unwrap();
+        fs::set_permissions(&fake_less, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = BTreeMap::from([("PATH".into(), format!("{}:/usr/bin:/bin", root.display()))]);
+        view_bytes(
+            ViewerMode::System,
+            &env,
+            root,
+            "notes.txt",
+            b"artifact fallback",
+            "artifact",
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "artifact fallback");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_with_system_target_uses_platform_opener_allowlisted_env_and_timeout() {
+        use std::ffi::OsStr;
+        use std::sync::Mutex;
+        use streams::process::{ProcessError, ProcessOutput};
+
+        struct RecordingRunner {
+            requests: Mutex<Vec<ProcessRequest>>,
+            fail_message: Option<String>,
+        }
+        impl ProcessRunner for RecordingRunner {
+            fn run(
+                &self,
+                request: &ProcessRequest,
+            ) -> std::result::Result<ProcessOutput, ProcessError> {
+                self.requests.lock().unwrap().push(request.clone());
+                if let Some(message) = &self.fail_message {
+                    return Err(ProcessError {
+                        message: message.clone(),
+                        code: Some(1),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
+                Ok(ProcessOutput {
+                    status: std::process::Command::new("/usr/bin/true")
+                        .status()
+                        .or_else(|_| std::process::Command::new("/bin/true").status())
+                        .unwrap(),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let env = BTreeMap::from([
+            ("HOME".into(), "/Users/tester".into()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("DISPLAY".into(), ":0".into()),
+            ("SECRET_TOKEN".into(), "must-not-leak".into()),
+            ("EDITOR".into(), "nvim".into()),
+        ]);
+
+        let ok_runner = RecordingRunner {
+            requests: Mutex::new(Vec::new()),
+            fail_message: None,
+        };
+        open_with_system_target_macos(&ok_runner, &env, "/Users/tester/repo/docs/spec.md").unwrap();
+        let reqs = ok_runner.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let req = &reqs[0];
+        assert_eq!(req.program, Path::new("/usr/bin/open"));
+        assert_eq!(
+            req.args,
+            vec![OsStr::new("/Users/tester/repo/docs/spec.md")]
+        );
+        assert_eq!(req.allowed, vec![0]);
+        assert_eq!(req.timeout, 3.0);
+        assert_eq!(
+            req.env
+                .get(OsStr::new("HOME"))
+                .map(std::ffi::OsString::as_os_str),
+            Some(OsStr::new("/Users/tester"))
+        );
+        assert_eq!(
+            req.env
+                .get(OsStr::new("PATH"))
+                .map(std::ffi::OsString::as_os_str),
+            Some(OsStr::new("/usr/bin:/bin"))
+        );
+        assert_eq!(
+            req.env
+                .get(OsStr::new("DISPLAY"))
+                .map(std::ffi::OsString::as_os_str),
+            Some(OsStr::new(":0"))
+        );
+        assert!(!req.env.contains_key(OsStr::new("SECRET_TOKEN")));
+        assert!(!req.env.contains_key(OsStr::new("EDITOR")));
+
+        let err_runner = RecordingRunner {
+            requests: Mutex::new(Vec::new()),
+            fail_message: Some("native command failed (exit status: 1): no application".into()),
+        };
+        let err =
+            open_with_system_target_macos(&err_runner, &env, "/Users/tester/repo/docs/spec.md")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("no application"), "{err}");
+    }
+
+    #[test]
+    fn spawn_detached_with_early_check_surfaces_fast_errors_and_keeps_long_running_viewer_alive() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+
+        // 1. Fast exit 0 succeeds immediately.
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 0"]);
+        spawn_detached_with_early_check(ok_cmd, "xdg-open").unwrap();
+
+        // 2. Fast non-zero exit is surfaced explicitly instead of silently dropped.
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args(["-c", "exit 7"]);
+        let err = spawn_detached_with_early_check(fail_cmd, "xdg-open")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("xdg-open exited with"), "{err}");
+
+        // 3. Long-running viewer returns Ok after the brief check without terminating the child.
+        let tmp_file = root.join("marker.tmp");
+        let out_file = root.join("marker.txt");
+        let mut slow_cmd = Command::new("/bin/sh");
+        slow_cmd.args([
+            "-c",
+            &format!(
+                "sleep 0.4 && printf 'still-alive\\n' > \"{}\" && mv \"{}\" \"{}\"",
+                tmp_file.display(),
+                tmp_file.display(),
+                out_file.display()
+            ),
+        ]);
+        spawn_detached_with_early_check(slow_cmd, "xdg-open").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !out_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "still-alive\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_with_system_target_spawns_detached_xdg_open_with_allowlisted_env() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let tmp_file = root.join("xdg-capture.tmp");
+        let out_file = root.join("xdg-capture.txt");
+        let fake_xdg = root.join("xdg-open");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$HOME\" \"${{SECRET_TOKEN:-unset}}\" > \"{}\" && mv \"{}\" \"{}\"\n",
+            tmp_file.display(),
+            tmp_file.display(),
+            out_file.display()
+        );
+        fs::write(&fake_xdg, script).unwrap();
+        fs::set_permissions(&fake_xdg, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = BTreeMap::from([
+            ("HOME".into(), "/home/tester".into()),
+            ("PATH".into(), format!("{}:/usr/bin:/bin", root.display())),
+            ("SECRET_TOKEN".into(), "must-not-leak".into()),
+        ]);
+        open_with_system_target(&env, "/home/tester/doc.md").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !out_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(&out_file).unwrap(),
+            "/home/tester/doc.md|/home/tester|unset\n"
+        );
+
+        let empty_env = BTreeMap::from([("PATH".into(), String::new())]);
+        let err = open_with_system_target(&empty_env, "/home/tester/doc.md")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("xdg-open is unavailable"), "{err}");
     }
 }

@@ -41,6 +41,8 @@ pub enum ConfigKey {
     SyncAutoIntervalMinutes,
     #[strum(serialize = "herdr.viewer.mode")]
     HerdrViewerMode,
+    #[strum(serialize = "herdr.viewer.remote_mode")]
+    HerdrViewerRemoteMode,
     #[strum(serialize = "herdr.viewer.placement")]
     HerdrViewerPlacement,
     #[strum(serialize = "herdr.naming.tab")]
@@ -204,8 +206,22 @@ pub enum ViewerMode {
     Less,
     Hunk,
     Native,
+    System,
 }
 crate::codec::deserialize_string_enum!(ViewerMode);
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, EnumString, VariantNames, Display, AsRefStr,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum RemoteViewerMode {
+    Editor,
+    Less,
+    Hunk,
+    Native,
+}
+crate::codec::deserialize_string_enum!(RemoteViewerMode);
 
 #[derive(
     Debug,
@@ -263,6 +279,7 @@ pub struct ReportingModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HerdrSettings {
     pub viewer_mode: ViewerMode,
+    pub viewer_remote_mode: Option<RemoteViewerMode>,
     pub viewer_placement: ViewerPlacement,
     pub tab_naming: bool,
     pub workspace_naming: bool,
@@ -275,6 +292,7 @@ impl Default for HerdrSettings {
     fn default() -> Self {
         Self {
             viewer_mode: ViewerMode::Editor,
+            viewer_remote_mode: None,
             viewer_placement: ViewerPlacement::PaneRight,
             tab_naming: true,
             workspace_naming: true,
@@ -636,8 +654,16 @@ impl Config {
         };
 
         let herdr_defaults = HerdrSettings::default();
+        let viewer_remote_mode = lookup_toml(&data, "herdr.viewer.remote_mode")
+            .and_then(toml::Value::as_str)
+            .map(|raw| {
+                raw.parse::<RemoteViewerMode>()
+                    .map_err(|_| invalid("invalid herdr.viewer.remote_mode"))
+            })
+            .transpose()?;
         let herdr = HerdrSettings {
             viewer_mode: get_parsed(&data, "herdr.viewer.mode", herdr_defaults.viewer_mode)?,
+            viewer_remote_mode,
             viewer_placement: get_parsed(
                 &data,
                 "herdr.viewer.placement",
@@ -756,6 +782,13 @@ impl Config {
             "herdr.viewer.mode",
             toml::Value::String(s.herdr.viewer_mode.as_ref().into()),
         );
+        if let Some(remote_mode) = s.herdr.viewer_remote_mode {
+            insert_toml(
+                &mut root,
+                "herdr.viewer.remote_mode",
+                toml::Value::String(remote_mode.as_ref().into()),
+            );
+        }
         insert_toml(
             &mut root,
             "herdr.viewer.placement",
@@ -1086,8 +1119,16 @@ impl Config {
             }
             ConfigKey::HerdrViewerMode => {
                 text(key, &value)?.parse::<ViewerMode>().map_err(|_| {
-                    invalid("herdr.viewer.mode must be editor, less, hunk, or native")
+                    invalid("herdr.viewer.mode must be editor, less, hunk, native, or system")
                 })?;
+                Ok(value)
+            }
+            ConfigKey::HerdrViewerRemoteMode => {
+                text(key, &value)?
+                    .parse::<RemoteViewerMode>()
+                    .map_err(|_| {
+                        invalid("herdr.viewer.remote_mode must be editor, less, hunk, or native")
+                    })?;
                 Ok(value)
             }
             ConfigKey::HerdrViewerPlacement => {

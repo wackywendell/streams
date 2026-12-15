@@ -128,3 +128,56 @@ test('NativeController fences UI lifetime and routes open/close to adapter', asy
 
   assert.deepEqual(events, [['start'], ['open'], ['close'], ['dispose']]);
 });
+
+test('StreamCli.getConfig validates herdr.viewer.mode=system and optional herdr.viewer.remote_mode', async () => {
+  const baseSnapshot = () => ({
+    naming: { stream: 'automatic', session: 'automatic' },
+    herdr: {
+      viewer: { mode: 'system', placement: 'pane-right' },
+      naming: { tab: true, workspace: true },
+      cards: { auto_open: 'automatic' },
+      timeout_ms: 3000,
+      pane_height_fraction: 0.2,
+    },
+    pi: {
+      naming: { session: true, import_edits: true },
+      reporting: {
+        mode: 'automatic',
+        enrollment: 'automatic',
+        frequency: 1,
+        context: 'trimmed',
+        model: null,
+        session_logging: false,
+        debug_commands: false,
+      },
+    },
+  });
+
+  const cliSystem = new StreamCli('/tmp', async () => ({
+    code: 0,
+    stdout: JSON.stringify(baseSnapshot()),
+    stderr: '',
+  }));
+  const snap1 = await cliSystem.getConfig();
+  assert.equal(snap1.herdr.viewer.mode, 'system');
+  assert.equal(snap1.herdr.viewer.remote_mode, undefined);
+
+  const withRemote = baseSnapshot();
+  withRemote.herdr.viewer.remote_mode = 'native';
+  const cliRemote = new StreamCli('/tmp', async () => ({
+    code: 0,
+    stdout: JSON.stringify(withRemote),
+    stderr: '',
+  }));
+  const snap2 = await cliRemote.getConfig();
+  assert.equal(snap2.herdr.viewer.remote_mode, 'native');
+
+  const invalidRemote = baseSnapshot();
+  invalidRemote.herdr.viewer.remote_mode = 'system';
+  const cliBad = new StreamCli('/tmp', async () => ({
+    code: 0,
+    stdout: JSON.stringify(invalidRemote),
+    stderr: '',
+  }));
+  await assert.rejects(() => cliBad.getConfig(), /Invalid configuration snapshot/);
+});

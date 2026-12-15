@@ -16,7 +16,6 @@ use streams::{
         herdr::{HerdrClient, HerdrNativeSnapshot},
     },
     model::{Session, Stream},
-    process::{NativeProcessRunner, ProcessRequest, ProcessRunner},
     runtime::{
         card_settings::ConversationId,
         native_cards::{
@@ -364,38 +363,8 @@ fn activate(
                 return Err("unsafe browser URL".into());
             }
             let url = streams::model::reference_url(&link.url).ok_or("unsafe browser URL")?;
-            let env = environment
-                .iter()
-                .filter(|(key, _)| {
-                    [
-                        "HOME",
-                        "PATH",
-                        "DISPLAY",
-                        "WAYLAND_DISPLAY",
-                        "XDG_RUNTIME_DIR",
-                        "DBUS_SESSION_BUS_ADDRESS",
-                    ]
-                    .contains(&key.as_str())
-                })
-                .map(|(key, value)| (key.into(), value.into()))
-                .collect();
-            NativeProcessRunner
-                .run(&ProcessRequest {
-                    program: if cfg!(target_os = "macos") {
-                        "/usr/bin/open"
-                    } else {
-                        "xdg-open"
-                    }
-                    .into(),
-                    args: vec![url.as_str().into()],
-                    cwd: None,
-                    input: None,
-                    env,
-                    allowed: vec![0],
-                    timeout: 3.0,
-                })
-                .map(|_| ())
-                .map_err(|e| e.message)
+            super::pager::open_with_system_target(environment, url.as_str())
+                .map_err(|e| e.to_string())
         }
     }
 }

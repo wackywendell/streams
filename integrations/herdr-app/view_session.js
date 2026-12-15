@@ -82,7 +82,11 @@ export function renderSessionView({
   const sessionIcon = resolvedView.isUnopened
     ? div().flex_none().text_size(11).text_color(t.dim).child("○")
     : icon(tabPane?.program, 13, t.muted);
-  const references = buildReferenceItems(session);
+  const isLocalDocumentSession = coordinator.machineForHost(session.host_id) === null;
+  const references = buildReferenceItems(session, {
+    externalDocuments:
+      coordinator.herdrConfig.viewer_mode === "system" && isLocalDocumentSession,
+  });
   const streamKey = parentStream?.key ?? session.stream;
   const streamLabel = parentStream?.title || coordinator.streamTitle(streamKey);
   const sessionForeignHost = coordinator.foreignHostBadge(session, activeSpace?.machine);

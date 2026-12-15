@@ -44,7 +44,11 @@ export type CardMode = "automatic" | "manual";
 export type ConfigSnapshot = {
   naming: NamingSettings;
   herdr: {
-    viewer: { mode: "editor" | "less" | "hunk" | "native"; placement: "tab" | "pane-right" | "pane-down" | "floating" };
+    viewer: {
+      mode: "editor" | "less" | "hunk" | "native" | "system";
+      remote_mode?: "editor" | "less" | "hunk" | "native";
+      placement: "tab" | "pane-right" | "pane-down" | "floating";
+    };
     naming: { tab: boolean; workspace: boolean };
     cards: { auto_open: CardMode };
     timeout_ms: number;
@@ -147,7 +151,9 @@ function validateConfigSnapshot(raw: unknown): ConfigSnapshot {
   if (
     !object(herdr) ||
     !object(herdr.viewer) ||
-    !["editor", "less", "hunk", "native"].includes(herdr.viewer.mode) ||
+    !["editor", "less", "hunk", "native", "system"].includes(herdr.viewer.mode) ||
+    (herdr.viewer.remote_mode !== undefined &&
+      !["editor", "less", "hunk", "native"].includes(herdr.viewer.remote_mode)) ||
     !["tab", "pane-right", "pane-down", "floating"].includes(herdr.viewer.placement) ||
     !object(herdr.naming) ||
     typeof herdr.naming.tab !== "boolean" ||

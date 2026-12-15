@@ -22,6 +22,7 @@ fn config_keys_roundtrip_exact_wire_names() {
             "sync.auto_interval_minutes",
         ),
         (ConfigKey::HerdrViewerMode, "herdr.viewer.mode"),
+        (ConfigKey::HerdrViewerRemoteMode, "herdr.viewer.remote_mode"),
         (ConfigKey::HerdrViewerPlacement, "herdr.viewer.placement"),
         (ConfigKey::HerdrNamingTab, "herdr.naming.tab"),
         (ConfigKey::HerdrNamingWorkspace, "herdr.naming.workspace"),
@@ -190,6 +191,8 @@ fn invalid_setting_text_is_rejected() {
         (ConfigKey::CatalogRoot, "/bad\0path"),
         (ConfigKey::FrontendMode, ""),
         (ConfigKey::HerdrViewerMode, "vim"),
+        (ConfigKey::HerdrViewerRemoteMode, "system"),
+        (ConfigKey::HerdrViewerRemoteMode, "vim"),
         (ConfigKey::HerdrViewerPlacement, "pane-left"),
         (ConfigKey::HerdrNamingTab, "yes"),
         (ConfigKey::HerdrTimeoutMs, "0"),
@@ -320,4 +323,95 @@ command = "/usr/local/bin/custom-codex"
             "{key} {bad:?}"
         );
     }
+}
+
+#[test]
+fn herdr_viewer_system_and_remote_mode_roundtrip_and_validate() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let env = BTreeMap::from([
+        ("HOME".into(), home.to_str().unwrap().into()),
+        (
+            "XDG_CONFIG_HOME".into(),
+            home.join("config").to_str().unwrap().into(),
+        ),
+        (
+            "XDG_DATA_HOME".into(),
+            home.join("data").to_str().unwrap().into(),
+        ),
+        (
+            "XDG_STATE_HOME".into(),
+            home.join("state").to_str().unwrap().into(),
+        ),
+    ]);
+    let cfg = Config::new(&env, home).unwrap();
+
+    // Defaults: mode = editor, remote_mode unset (get_path_toml / get_path fail when unset).
+    let defaults = cfg.load().unwrap();
+    assert_eq!(defaults.herdr.viewer_mode, ViewerMode::Editor);
+    assert_eq!(defaults.herdr.viewer_remote_mode, None);
+    let unset_err = cfg
+        .get_path_toml(ConfigPath::Key(ConfigKey::HerdrViewerRemoteMode))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unset_err.contains("herdr.viewer.remote_mode is not set"),
+        "{unset_err}"
+    );
+    assert!(cfg.get(ConfigKey::HerdrViewerRemoteMode).is_err());
+    assert!(
+        cfg.get_path(ConfigPath::Section(ConfigSection::HerdrViewer))
+            .unwrap()
+            .get("remote_mode")
+            .is_none()
+    );
+
+    // Setting mode = system and remote_mode = hunk/native/editor/less works and persists.
+    cfg.set(ConfigKey::HerdrViewerMode, "system").unwrap();
+    assert_eq!(cfg.load().unwrap().herdr.viewer_mode, ViewerMode::System);
+    assert_eq!(
+        cfg.get(ConfigKey::HerdrViewerMode).unwrap(),
+        json!("system")
+    );
+
+    for (raw, expected) in [
+        ("editor", RemoteViewerMode::Editor),
+        ("less", RemoteViewerMode::Less),
+        ("hunk", RemoteViewerMode::Hunk),
+        ("native", RemoteViewerMode::Native),
+    ] {
+        cfg.set(ConfigKey::HerdrViewerRemoteMode, raw).unwrap();
+        assert_eq!(cfg.load().unwrap().herdr.viewer_remote_mode, Some(expected));
+        assert_eq!(
+            cfg.get(ConfigKey::HerdrViewerRemoteMode).unwrap(),
+            json!(raw)
+        );
+    }
+
+    // Invalid writes fail with exact messages without mutating config.toml.
+    let before = fs::read_to_string(cfg.config_path()).unwrap();
+    let mode_err = cfg
+        .set(ConfigKey::HerdrViewerMode, "vim")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mode_err.contains("herdr.viewer.mode must be editor, less, hunk, native, or system"),
+        "{mode_err}"
+    );
+    let remote_system_err = cfg
+        .set(ConfigKey::HerdrViewerRemoteMode, "system")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        remote_system_err
+            .contains("herdr.viewer.remote_mode must be editor, less, hunk, or native"),
+        "{remote_system_err}"
+    );
+    assert_eq!(fs::read_to_string(cfg.config_path()).unwrap(), before);
+
+    // Unsetting remote_mode reverts to None and fails get_path again.
+    cfg.unset(ConfigKey::HerdrViewerRemoteMode).unwrap();
+    assert_eq!(cfg.load().unwrap().herdr.viewer_remote_mode, None);
+    assert!(cfg.get(ConfigKey::HerdrViewerRemoteMode).is_err());
+    assert_eq!(cfg.load().unwrap().herdr.viewer_mode, ViewerMode::System);
 }

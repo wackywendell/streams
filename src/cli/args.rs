@@ -472,7 +472,7 @@ pub(super) enum DocumentCommand {
         session: String,
         /// Relative document path key on the Session
         path: String,
-        /// Override herdr.viewer.mode for this invocation (editor, less, or hunk)
+        /// Override herdr.viewer.mode for this invocation (editor, less, hunk, or system)
         #[arg(long)]
         mode: Option<String>,
     },
